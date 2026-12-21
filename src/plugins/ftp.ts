@@ -37,6 +37,7 @@ export interface FTPPlugin {
     pass?: string;
     path?: string;
     filename: string;
+    encoding?: 'utf8' | 'base64';
   }): Promise<{
     success: boolean;
     content: string;
@@ -52,6 +53,7 @@ export interface FTPPlugin {
     path?: string;
     filename: string;
     content: string;
+    encoding?: 'utf8' | 'base64';
   }): Promise<{
     success: boolean;
     message: string;

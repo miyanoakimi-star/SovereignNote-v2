@@ -60,12 +60,14 @@ pub fn router(state: AppState) -> Router {
 }
 
 fn parse_notes_from_bytes(bytes: &[u8]) -> Result<Vec<Note>, String> {
-    if let Ok(notes) = serde_json::from_slice::<Vec<Note>>(bytes) {
+    let raw = std::str::from_utf8(bytes).map_err(|_| "无法解析备份 JSON 编码".to_string())?;
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    if let Ok(notes) = serde_json::from_str::<Vec<Note>>(trimmed) {
         return Ok(notes);
     }
     
     // 降级尝试：如果备份文件是完整的 App JSON 数据，则提取里面的 notes
-    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
         if let Some(notes_val) = value.get("notes") {
             if let Ok(notes) = serde_json::from_value::<Vec<Note>>(notes_val.clone()) {
                 return Ok(notes);
@@ -74,6 +76,27 @@ fn parse_notes_from_bytes(bytes: &[u8]) -> Result<Vec<Note>, String> {
     }
     
     Err("无法识别的备份 JSON 格式".to_string())
+}
+
+fn export_db_snapshot_bytes(pool: &DbPool) -> Result<Vec<u8>, String> {
+    let tmp_path = std::env::temp_dir().join(format!("ftp_export_{}.db", uuid::Uuid::new_v4()));
+    db::create_db_snapshot(pool, &tmp_path)?;
+    let read_res = std::fs::read(&tmp_path).map_err(|e| format!("读取数据库快照失败: {}", e));
+    let _ = std::fs::remove_file(&tmp_path);
+    read_res
+}
+
+fn merge_backup_bytes(pool: &DbPool, bytes: &[u8]) -> Result<Vec<Note>, String> {
+    if bytes.len() >= 16 && &bytes[..16] == b"SQLite format 3\0" {
+        let tmp_path = std::env::temp_dir().join(format!("ftp_import_{}.db", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp_path, bytes).map_err(|e| format!("写入临时数据库失败: {}", e))?;
+        let res = db::merge_from_db_file(pool, &tmp_path);
+        let _ = std::fs::remove_file(&tmp_path);
+        return res;
+    }
+
+    let notes = parse_notes_from_bytes(bytes)?;
+    db::sync_notes(pool, notes).map_err(|e| format!("合并数据到本地数据库失败: {}", e))
 }
 
 // ------------------- 新架构端点实现 -------------------
@@ -254,58 +277,70 @@ async fn pull_from_ftp(
     Json(config): Json<FtpConfig>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let session_id = uuid::Uuid::new_v4().to_string();
-    let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("start"), "INFO", "主平台触发【FTP 自助拉取备份进程】（正在开启异步拉流服务）");
-    
-    let bytes_opt = FtpStorageProvider::download_sync(&state.pool, Some(&session_id), &config).await.map_err(|e| {
-        let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("error"), "ERROR", &format!("FTP 下载阶段传输中断: {}", e));
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "success": false,
-                "message": format!("FTP 下载失败: {}", e)
-            })),
-        )
-    })?;
+    let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("start"), "INFO", "触发【FTP 拉取备份】（优先 sovereign_backup.db，兼容旧版 .json）");
+
+    let mut source_name = "sovereign_backup.db";
+    let mut bytes_opt = FtpStorageProvider::download_sync_file(&state.pool, Some(&session_id), &config, "sovereign_backup.db")
+        .await
+        .map_err(|e| {
+            let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("error"), "ERROR", &format!("FTP 下载中断: {}", e));
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "success": false,
+                    "message": format!("FTP 下载失败: {}", e)
+                })),
+            )
+        })?;
+
+    if bytes_opt.is_none() {
+        source_name = "sovereign_backup.json";
+        bytes_opt = FtpStorageProvider::download_sync_file(&state.pool, Some(&session_id), &config, "sovereign_backup.json")
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "success": false,
+                        "message": format!("FTP 兼容拉取旧版 JSON 失败: {}", e)
+                    })),
+                )
+            })?;
+    }
 
     let bytes = match bytes_opt {
         Some(b) => b,
         None => {
-            let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("end"), "WARN", "未匹配到任何归档卷存在。同步中断返回。");
+            let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("end"), "WARN", "远程未发现 sovereign_backup.db 或旧版 sovereign_backup.json。");
             return Ok(Json(serde_json::json!({
                 "success": true,
-                "message": "FTP 服务器上未发现备份文件(sovereign_backup.json)，无法提取备份。",
+                "message": "FTP 服务器上未发现备份文件（sovereign_backup.db 或旧版 .json）。",
                 "notes": []
             })));
         }
     };
 
-    let notes = parse_notes_from_bytes(&bytes).map_err(|e| {
-        let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("error"), "ERROR", &format!("远程归档物序列化损坏，反序列化冲突: {}", e));
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "success": false,
-                "message": format!("解析备份文件失败: {}", e)
-            })),
-        )
-    })?;
+    let pool = state.pool.clone();
+    let merged_notes = tokio::task::spawn_blocking(move || merge_backup_bytes(&pool, &bytes))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "success": false, "message": e.to_string() })),
+            )
+        })?
+        .map_err(|e| {
+            let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("error"), "ERROR", &format!("合并远程备份失败: {}", e));
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "success": false, "message": e })),
+            )
+        })?;
 
-    let merged_notes = db::sync_notes(&state.pool, notes).map_err(|e| {
-        let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("error"), "ERROR", &format!("本地缓存写入引擎处理异常: {}", e));
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "success": false,
-                "message": "合并数据到本地数据库失败",
-                "error": e.to_string()
-            })),
-        )
-    })?;
-
-    let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("end"), "SUCCESS", &format!("FTP 下行同步成功完毕，本地已合流并刷新。当前全局活跃备忘记录: {} 篇", merged_notes.len()));
+    let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("end"), "SUCCESS", &format!("已从 {} 拉取并完成 LWW 合并，共 {} 篇记录。", source_name, merged_notes.len()));
     Ok(Json(serde_json::json!({
         "success": true,
-        "message": "FTP 数据拉取并合并成功！",
+        "message": format!("已从 {} 拉取并合并成功！", source_name),
         "notes": merged_notes
     })))
 }
@@ -315,69 +350,68 @@ async fn bidirectional_ftp_sync(
     Json(config): Json<FtpConfig>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let session_id = uuid::Uuid::new_v4().to_string();
-    let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("start"), "INFO", "收到手动【双向合并融合同步】触发流：开始执行下行拉取。");
+    let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("start"), "INFO", "触发【FTP 双向同步】（优先 .db，兼容旧版 .json）");
     
-    // 1. 下载 FTP 备份（若文件存在）
-    let bytes_opt = FtpStorageProvider::download_sync(&state.pool, Some(&session_id), &config).await.map_err(|e| {
-        let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("error"), "ERROR", &format!("双向同步下载错误: {}", e));
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "success": false,
-                "message": format!("FTP 备份合并下载失败: {}", e)
-            })),
-        )
-    })?;
+    // 1. 下载远程备份（优先 .db，其次旧版 .json）
+    let mut bytes_opt = FtpStorageProvider::download_sync_file(&state.pool, Some(&session_id), &config, "sovereign_backup.db")
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "success": false,
+                    "message": format!("FTP 备份合并下载失败: {}", e)
+                })),
+            )
+        })?;
 
-    if let Some(bytes) = bytes_opt {
-        if let Ok(ftp_notes) = parse_notes_from_bytes(&bytes) {
-            let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("lww_merge"), "INFO", &format!("拉回 {} 条云端记录，并就地调起双端 LWW 最终一致性调停机制...", ftp_notes.len()));
-            let _ = db::sync_notes(&state.pool, ftp_notes);
-        }
+    if bytes_opt.is_none() {
+        bytes_opt = FtpStorageProvider::download_sync_file(&state.pool, Some(&session_id), &config, "sovereign_backup.json")
+            .await
+            .unwrap_or(None);
     }
 
-    // 2. 取出合并后的全部最新 LWW 笔记记录
-    let all_notes = db::get_all_notes(&state.pool).map_err(|e| {
-        let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("error"), "ERROR", &format!("加载本地全量状态失败: {}", e));
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "success": false,
-                "message": "获取最新的本地数据库记录出错",
-                "error": e.to_string()
-            })),
-        )
-    })?;
+    if let Some(bytes) = bytes_opt {
+        let pool = state.pool.clone();
+        let _ = tokio::task::spawn_blocking(move || merge_backup_bytes(&pool, &bytes)).await;
+    }
 
-    // 3. 序列化并再回推覆盖 FTP 备份，完成双向闭环同步
-    let upload_content = serde_json::to_vec(&all_notes).map_err(|e| {
-        let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("error"), "ERROR", &format!("融合后包体序列化失败: {}", e));
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "success": false,
-                "message": "对合并后的数据序列化失败",
-                "error": e.to_string()
-            })),
-        )
-    })?;
+    // 2. 导出合并后的 SQLite .db 快照字节流
+    let pool_for_export = state.pool.clone();
+    let upload_content = tokio::task::spawn_blocking(move || export_db_snapshot_bytes(&pool_for_export))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "success": false, "message": e.to_string() })),
+            )
+        })?
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "success": false, "message": e })),
+            )
+        })?;
 
-    let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("upload"), "INFO", &format!("双向合并完成！启动上行安全推流，覆盖云端，上载 Payload 尺寸: {} 字节。", upload_content.len()));
-    FtpStorageProvider::upload_sync(&state.pool, Some(&session_id), &config, upload_content).await.map_err(|e| {
-        let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("error"), "ERROR", &format!("同步最终写入操作失败: {}", e));
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "success": false,
-                "message": format!("FTP 覆盖同步更新失败: {}", e)
-            })),
-        )
-    })?;
+    // 3. 上传 sovereign_backup.db 完成双向同步
+    let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("upload"), "INFO", &format!("开始回推 SQLite 快照 sovereign_backup.db（{} 字节）", upload_content.len()));
+    FtpStorageProvider::upload_sync_file(&state.pool, Some(&session_id), &config, "sovereign_backup.db", upload_content)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "success": false,
+                    "message": format!("FTP 上传 sovereign_backup.db 失败: {}", e)
+                })),
+            )
+        })?;
 
-    let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("end"), "SUCCESS", &format!("FTP 双向状态自动纠偏和强一致合流告捷！多端设备均已收敛至 {} 篇全局最新快照状态。", all_notes.len()));
+    let all_notes = db::get_all_notes(&state.pool).unwrap_or_default();
+    let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("end"), "SUCCESS", &format!("FTP 双向同步完成！当前共 {} 条记录。", all_notes.len()));
     Ok(Json(serde_json::json!({
         "success": true,
-        "message": "FTP 双向同步成功！云端与本地已融合同步。",
+        "message": "FTP 双向同步成功（sovereign_backup.db）！",
         "notes": all_notes
     })))
 }
@@ -407,41 +441,35 @@ async fn sync_to_ftp(
     Json(config): Json<FtpConfig>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let session_id = uuid::Uuid::new_v4().to_string();
-    let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("start"), "INFO", "主平台触发【FTP 推送冷归档】指令（上行独占式）");
-    let notes = db::get_all_notes(&state.pool).map_err(|e| {
-        let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("error"), "ERROR", &format!("推送前读取本地快照失败: {}", e));
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "success": false,
-                "message": "读取数据库失败",
-                "error": e.to_string()
-            })),
-        )
-    })?;
+    let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("start"), "INFO", "触发【FTP 推送 SQLite 数据库快照】");
+
+    let pool_for_export = state.pool.clone();
+    let content = tokio::task::spawn_blocking(move || export_db_snapshot_bytes(&pool_for_export))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "success": false, "message": e.to_string() })),
+            )
+        })?
+        .map_err(|e| {
+            let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("error"), "ERROR", &format!("导出 SQLite 快照失败: {}", e));
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "success": false, "message": e })),
+            )
+        })?;
     
-    let content = serde_json::to_vec(&notes).map_err(|e| {
-        let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("error"), "ERROR", &format!("本地包体打包编码异常: {}", e));
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "success": false,
-                "message": "序列化数据失败",
-                "error": e.to_string()
-            })),
-        )
-    })?;
-    
-    match FtpStorageProvider::upload_sync(&state.pool, Some(&session_id), &config, content).await {
+    match FtpStorageProvider::upload_sync_file(&state.pool, Some(&session_id), &config, "sovereign_backup.db", content).await {
         Ok(_) => {
-            let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("end"), "SUCCESS", &format!("上行推送宣告成功。共归档：{} 条备忘。", notes.len()));
+            let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("end"), "SUCCESS", "SQLite 备份 sovereign_backup.db 推送成功。");
             Ok(Json(serde_json::json!({
                 "success": true,
-                "message": "FTP 备份推送成功"
+                "message": "FTP 数据库备份推送成功 (sovereign_backup.db)"
             })))
         }
         Err(e) => {
-            let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("error"), "ERROR", &format!("上行推送物理写入失败: {}", e));
+            let _ = db::add_sync_log_detailed(&state.pool, Some(&session_id), Some("ftp"), Some("error"), "ERROR", &format!("上行推送失败: {}", e));
             Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({

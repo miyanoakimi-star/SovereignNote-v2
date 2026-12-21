@@ -4,9 +4,10 @@ import {
   FileText,
   Info,
   Menu,
-  Rocket,
+  Moon,
   Search,
   Settings,
+  Sun,
   Tag,
 } from 'lucide-react';
 import { NavState } from '../types';
@@ -110,43 +111,39 @@ export default function Sidebar({
           icon={<Calendar className="w-4 h-4 text-emerald-500" />}
           label="日历"
         />
-        <NavItem
-          active={navState === 'tools'}
-          onClick={() => setNavState('tools')}
-          icon={<Rocket className="w-4 h-4 text-amber-500" />}
-          label="工具箱"
-        />
 
         {/* 多端环境与自适应 */}
-        <div className="pt-3 px-0.5">
-          <div className="sn-panel p-2.5 rounded-xl border sn-border space-y-2.5">
-            <h3 className="text-[10px] font-bold text-emerald-500 uppercase tracking-wider">
-              多端环境与主题
+        <div className="pt-4 px-0.5">
+          <div className="sn-panel p-3 rounded-xl border sn-border space-y-3">
+            <h3 className="text-[11px] font-bold sn-muted tracking-wide">
+              显示与设备适配
             </h3>
 
-            {/* Day / Night toggle */}
+            {/* Day / Night segmented toggle */}
             <div className="grid grid-cols-2 gap-1 rounded-lg sn-surface p-0.5 border sn-border">
               <button
                 type="button"
                 onClick={() => setThemeMode('day')}
-                className={`py-1 text-[11px] font-semibold rounded-md transition-colors ${
+                className={`h-8 flex items-center justify-center gap-1.5 text-[11px] font-semibold rounded-md transition-colors ${
                   themeMode === 'day'
                     ? 'bg-amber-500 text-slate-950 font-bold'
                     : 'sn-muted hover:sn-text'
                 }`}
               >
-                ☀️ 日间
+                <Sun className="w-3.5 h-3.5" />
+                <span>日间</span>
               </button>
               <button
                 type="button"
                 onClick={() => setThemeMode('night')}
-                className={`py-1 text-[11px] font-semibold rounded-md transition-colors ${
+                className={`h-8 flex items-center justify-center gap-1.5 text-[11px] font-semibold rounded-md transition-colors ${
                   themeMode === 'night'
                     ? 'bg-indigo-600 text-white font-bold'
                     : 'sn-muted hover:sn-text'
                 }`}
               >
-                🌙 夜间
+                <Moon className="w-3.5 h-3.5" />
+                <span>夜间</span>
               </button>
             </div>
 
@@ -244,7 +241,7 @@ function NavItem({
     <button
       type="button"
       onClick={onClick}
-      className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-semibold transition-colors ${
+      className={`w-full min-h-[38px] flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-semibold transition-colors ${
         active
           ? 'bg-indigo-600/15 text-indigo-500'
           : 'sn-muted hover:sn-surface hover:sn-text'

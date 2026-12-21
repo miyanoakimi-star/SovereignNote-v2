@@ -29,6 +29,7 @@ import {
 import { AiCustomCommand, AiModelPreset, NavState, Note } from '../types';
 import { parseMarkdown } from '../utils/markdown';
 import { universalExport } from '../utils/export';
+import { deriveNoteTitle } from '../utils/noteTitle';
 import {
   EditorAiAction,
   runCustomNoteAiInstruction,
@@ -420,32 +421,52 @@ export default function NoteEditor({
     } else if (format === 'txt') {
       mime = 'text/plain';
       ext = 'txt';
+      const displayTitle = deriveNoteTitle(activeNote);
       fileContents =
-        `标题: ${activeNote.title}\n\n` +
+        `标题: ${displayTitle}\n\n` +
         activeNote.content.replace(/#[a-zA-Z0-9_\u4e00-\u9fa5/]+/g, '').replace(/[#*`>-]/g, '').trim();
     } else if (format === 'html') {
       mime = 'text/html';
       ext = 'html';
+      const displayTitle = deriveNoteTitle(activeNote);
       const parsedHTML = parseMarkdown(activeNote.content);
-      fileContents = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>${activeNote.title}</title></head><body><h1>${activeNote.title}</h1>${parsedHTML}</body></html>`;
+      fileContents = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>${displayTitle}</title></head><body><h1>${displayTitle}</h1>${parsedHTML}</body></html>`;
     } else if (format === 'json') {
       mime = 'application/json';
       ext = 'json';
-      fileContents = JSON.stringify(activeNote, null, 2);
+      fileContents = JSON.stringify(
+        {
+          ...activeNote,
+          title: deriveNoteTitle(activeNote),
+        },
+        null,
+        2
+      );
     }
 
-    universalExport(fileContents, `${(activeNote.title || 'note').replace(/\s+/g, '_')}.${ext}`, mime);
+    const safeFileTitle = deriveNoteTitle(activeNote).replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 60) || 'note';
+    universalExport(fileContents, `${safeFileTitle}.${ext}`, mime);
     setIsExportMenuOpen(false);
   };
 
   const handleExportAllMarkdown = () => {
     const activeNotes = notes.filter((n) => !n.deleted);
-    notify('info', `正在导出 ${activeNotes.length} 篇 Markdown 笔记`);
-    activeNotes.forEach((n, idx) => {
-      setTimeout(() => {
-        universalExport(n.content, `${(n.title || 'note').replace(/\s+/g, '_')}.md`, 'text/markdown');
-      }, idx * 150);
-    });
+    if (activeNotes.length === 0) {
+      notify('info', '当前没有可导出的笔记');
+      setIsExportMenuOpen(false);
+      return;
+    }
+    const mergedMarkdown = activeNotes
+      .map((n) => {
+        const title = deriveNoteTitle(n);
+        const body = (n.content || '').trim();
+        const heading = body.startsWith('#') ? '' : `# ${title}\n\n`;
+        return `<!-- note-id: ${n.id}${n.folder ? ` | folder: ${n.folder}` : ''} -->\n${heading}${body}`;
+      })
+      .join('\n\n---\n\n');
+    const dateStr = new Date().toISOString().slice(0, 10);
+    universalExport(mergedMarkdown, `sovereign_all_notes_${dateStr}.md`, 'text/markdown');
+    notify('success', `已将 ${activeNotes.length} 篇笔记合并导出为单一 Markdown 文件`);
     setIsExportMenuOpen(false);
   };
 
@@ -642,7 +663,7 @@ export default function NoteEditor({
             type="text"
             value={activeNote.title}
             onChange={(e) => handleNoteChange(e.target.value, activeNote.content)}
-            placeholder="输入标题..."
+            placeholder="输入标题（留空将自动取正文首行）"
             className="bg-transparent text-sm lg:text-base font-bold sn-text border-none focus:outline-none focus:ring-0 min-w-[90px] flex-1 max-w-xs truncate"
           />
 
@@ -728,7 +749,7 @@ export default function NoteEditor({
                           : 'sn-text hover:bg-indigo-500/10'
                       }`}
                     >
-                      <span className="font-semibold truncate">{n.title || '无标题笔记'}</span>
+                      <span className="font-semibold truncate">{deriveNoteTitle(n)}</span>
                       <span className="text-[11px] sn-muted truncate">
                         {(n.content || '').replace(/\s+/g, ' ').slice(0, 60) || '空白内容'}
                       </span>

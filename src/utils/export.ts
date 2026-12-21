@@ -1,37 +1,209 @@
+import { Capacitor } from '@capacitor/core';
 import { emitToast } from '../components/UiFeedback';
+import { SovereignNative } from '../plugins/sovereignNative';
 
-export const universalExport = async (data: string, filename: string, mimeType: string = 'application/json') => {
-  const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
+function getFileExtension(filename: string): string {
+  const dot = filename.lastIndexOf('.');
+  if (dot < 0) return '.txt';
+  return filename.slice(dot).toLowerCase();
+}
 
-  if (!isMobile && 'showSaveFilePicker' in window) {
+function normalizeMimeType(mimeType: string, filename: string): string {
+  const ext = getFileExtension(filename);
+  if (ext === '.json') return 'application/json;charset=utf-8';
+  if (ext === '.md' || ext === '.markdown') return 'text/markdown;charset=utf-8';
+  if (ext === '.txt') return 'text/plain;charset=utf-8';
+  if (ext === '.db' || ext === '.sqlite') return 'application/octet-stream';
+  if (ext === '.zip') return 'application/zip';
+  if (mimeType && !mimeType.includes('charset') && (mimeType.startsWith('text/') || mimeType === 'application/json')) {
+    return `${mimeType};charset=utf-8`;
+  }
+  return mimeType || 'application/octet-stream';
+}
+
+function triggerAnchorDownload(blob: Blob, filename: string): boolean {
+  try {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.rel = 'noopener';
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    // Keep object URL alive long enough for desktop & legacy WebView download managers to finish reading
+    setTimeout(() => {
+      if (link.parentNode) {
+        link.parentNode.removeChild(link);
+      }
+      URL.revokeObjectURL(url);
+    }, 60000);
+    return true;
+  } catch (err) {
+    console.error('Anchor download failed:', err);
+    return false;
+  }
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+/**
+ * Export binary content (such as SQLite .db or .zip backups) reliably across Desktop, Web, and Android.
+ */
+export const universalExportBinary = async (
+  bytes: Uint8Array,
+  filename: string,
+  mimeType: string = 'application/octet-stream',
+  folderName: string = 'backup'
+): Promise<boolean> => {
+  if (!bytes || bytes.byteLength === 0) {
+    emitToast('error', `导出失败：「${filename}」内容为空`);
+    return false;
+  }
+
+  const normalizedMime = normalizeMimeType(mimeType, filename);
+
+  // Android native direct write avoids WebView 0-byte blob downloads
+  if (Capacitor.isNativePlatform()) {
     try {
-      const handle = await (window as any).showSaveFilePicker({
-        suggestedName: filename,
-        types: [{ description: 'Sovereign File', accept: { [mimeType]: ['.json', '.txt', '.md'] } }],
+      const res = await SovereignNative.exportFile({
+        folderName,
+        filename,
+        content: uint8ToBase64(bytes),
+        encoding: 'base64',
       });
-      const writable = await handle.createWritable();
-      await writable.write(data);
-      await writable.close();
-      emitToast('success', '导出成功：已保存至选择的路径');
-      return;
+      if (res.success) {
+        emitToast('success', `导出成功：${res.path || `SovereignNote/${folderName}/${filename}`}`);
+        return true;
+      }
+      throw new Error(res.message || '写入文件失败');
     } catch (err: any) {
-      if (err.name !== 'AbortError') throw err;
-      return;
+      emitToast('error', `移动端导出失败：${err?.message || err}`);
+      return false;
     }
   }
 
-  showMobileExportHub(data, filename, mimeType);
+  const blob = new Blob([bytes as unknown as BlobPart], { type: normalizedMime });
+  const ext = getFileExtension(filename);
+
+  if ('showSaveFilePicker' in window) {
+    try {
+      const baseMime = normalizedMime.split(';')[0];
+      const handle = await (window as any).showSaveFilePicker({
+        suggestedName: filename,
+        types: [{ description: 'SovereignNote File', accept: { [baseMime]: [ext] } }],
+      });
+      const writable = await handle.createWritable();
+      await writable.write(blob);
+      await writable.close();
+      emitToast('success', `导出成功：${filename}（${Math.max(1, Math.round(bytes.byteLength / 1024))} KB）`);
+      return true;
+    } catch (err: any) {
+      if (err?.name === 'AbortError') return false;
+      // Fall through to standard anchor download
+    }
+  }
+
+  const ok = triggerAnchorDownload(blob, filename);
+  if (ok) {
+    emitToast('success', `已触发下载：${filename}`);
+  } else {
+    emitToast('error', `导出失败：无法保存 ${filename}`);
+  }
+  return ok;
+};
+
+/**
+ * Export UTF-8 text content (.json, .md, .txt, .mm) reliably across Desktop, Web, and Android without blank files.
+ */
+export const universalExport = async (
+  data: string,
+  filename: string,
+  mimeType: string = 'application/json',
+  folderName: string = 'export'
+): Promise<boolean> => {
+  const safeContent = typeof data === 'string' ? data : String(data ?? '');
+  if (!safeContent || safeContent.length === 0) {
+    emitToast('error', `导出失败：「${filename}」内容为空`);
+    return false;
+  }
+
+  const normalizedMime = normalizeMimeType(mimeType, filename);
+  const ext = getFileExtension(filename);
+  const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
+
+  // 1) Capacitor Android native storage write (fixes 0-byte WebView downloads completely)
+  if (Capacitor.isNativePlatform()) {
+    try {
+      const res = await SovereignNative.exportFile({
+        folderName,
+        filename,
+        content: safeContent,
+      });
+      if (res.success) {
+        emitToast('success', `已保存至：${res.path || `SovereignNote/${folderName}/${filename}`}`);
+        return true;
+      }
+    } catch (err: any) {
+      console.warn('Native exportFile failed, falling back to mobile export hub:', err);
+      emitToast('info', `直写本地存储失败，已切换备用导出方式：${err?.message || err}`);
+    }
+    showMobileExportHub(safeContent, filename, normalizedMime);
+    return true;
+  }
+
+  // 2) Desktop modern File System Access API
+  if (!isMobile && 'showSaveFilePicker' in window) {
+    try {
+      const baseMime = normalizedMime.split(';')[0];
+      const handle = await (window as any).showSaveFilePicker({
+        suggestedName: filename,
+        types: [{ description: 'SovereignNote File', accept: { [baseMime]: [ext] } }],
+      });
+      const writable = await handle.createWritable();
+      const encoded = new TextEncoder().encode(safeContent);
+      await writable.write(encoded);
+      await writable.close();
+      emitToast('success', `导出成功：${filename}（${Math.max(1, Math.round(encoded.byteLength / 1024))} KB）`);
+      return true;
+    } catch (err: any) {
+      if (err?.name === 'AbortError') return false;
+      // Fall through cleanly to anchor download
+      console.warn('showSaveFilePicker failed, falling back to blob download:', err);
+    }
+  }
+
+  // 3) Standard UTF-8 encoded Blob download (desktop fallback & non-native mobile browsers)
+  const blob = new Blob([new TextEncoder().encode(safeContent)], { type: normalizedMime });
+  if (!isMobile) {
+    const ok = triggerAnchorDownload(blob, filename);
+    if (ok) {
+      emitToast('success', `导出成功：${filename}`);
+      return true;
+    }
+  }
+
+  // 4) Mobile browser helper modal (share / copy / download)
+  showMobileExportHub(safeContent, filename, normalizedMime);
+  return true;
 };
 
 function showMobileExportHub(data: string, filename: string, mimeType: string) {
   const existingModal = document.getElementById('sovereign-export-modal');
-  if (existingModal) {
-    document.body.removeChild(existingModal);
+  if (existingModal && existingModal.parentNode) {
+    existingModal.parentNode.removeChild(existingModal);
   }
 
   const modal = document.createElement('div');
   modal.id = 'sovereign-export-modal';
-  modal.className = 'fixed inset-0 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4 z-[9999]';
+  modal.className = 'fixed inset-0 bg-slate-950/80 flex items-center justify-center p-4 z-[9999]';
 
   const card = document.createElement('div');
   card.className = 'sn-panel border sn-border rounded-2xl max-w-sm w-full p-6 sn-text shadow-2xl space-y-4 font-sans';
@@ -40,7 +212,7 @@ function showMobileExportHub(data: string, filename: string, mimeType: string) {
   titleRow.className = 'flex items-start gap-3 border-b sn-border pb-3.5';
 
   const iconBadge = document.createElement('div');
-  iconBadge.className = 'w-10 h-10 rounded-xl bg-indigo-600/20 text-indigo-400 flex items-center justify-center text-sm font-bold shrink-0';
+  iconBadge.className = 'w-10 h-10 rounded-xl bg-indigo-600/20 text-indigo-500 flex items-center justify-center text-xs font-bold shrink-0';
   iconBadge.textContent = '导出';
 
   const titleMeta = document.createElement('div');
@@ -48,12 +220,12 @@ function showMobileExportHub(data: string, filename: string, mimeType: string) {
 
   const titleEl = document.createElement('h3');
   titleEl.className = 'text-sm font-bold sn-text leading-snug';
-  titleEl.textContent = '多端数据备份与导出助手';
+  titleEl.textContent = '文件导出助手';
 
   const fileEl = document.createElement('p');
-  fileEl.className = 'text-[10px] sn-muted truncate mt-0.5';
+  fileEl.className = 'text-[11px] sn-muted truncate mt-0.5 font-mono';
   fileEl.title = filename;
-  fileEl.textContent = filename;
+  fileEl.textContent = `${filename} (${Math.max(1, Math.round(data.length / 1024))} KB)`;
 
   titleMeta.appendChild(titleEl);
   titleMeta.appendChild(fileEl);
@@ -62,37 +234,41 @@ function showMobileExportHub(data: string, filename: string, mimeType: string) {
   card.appendChild(titleRow);
 
   const notice = document.createElement('div');
-  notice.className = 'text-[11px] sn-text-secondary leading-relaxed sn-surface p-3 rounded-xl border sn-border space-y-1.5';
-  notice.innerHTML = `
-    <p><span class="font-bold text-indigo-400">设备兼容说明：</span></p>
-    <p class="sn-muted text-[10.5px]">部分移动端沙盒环境会限制浏览器直接写入本地文件系统。以下通道可确保备份数据完整保存：</p>
-  `;
+  notice.className = 'text-xs sn-text-secondary leading-relaxed sn-surface p-3 rounded-xl border sn-border space-y-1';
+  const noticeTitle = document.createElement('p');
+  noticeTitle.className = 'font-semibold text-indigo-500';
+  noticeTitle.textContent = '设备兼容提示';
+  const noticeBody = document.createElement('p');
+  noticeBody.className = 'sn-muted text-[11px]';
+  noticeBody.textContent = '若当前浏览器限制直接写入本地文件，可通过系统分享、复制或标准下载完整保存数据：';
+  notice.appendChild(noticeTitle);
+  notice.appendChild(noticeBody);
   card.appendChild(notice);
 
   const buttonStack = document.createElement('div');
   buttonStack.className = 'space-y-2.5';
 
   const nav = navigator as any;
-  const canShare = !!nav.share;
+  const canShare = Boolean(nav.share);
 
   const shareBtn = document.createElement('button');
   shareBtn.type = 'button';
-  shareBtn.className = `w-full h-11 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition active:scale-95 ${
+  shareBtn.className = `w-full h-11 rounded-xl text-xs font-bold flex items-center justify-center transition ${
     canShare
-      ? 'bg-indigo-600 hover:bg-indigo-500 text-white shadow-lg shadow-indigo-500/15'
+      ? 'bg-indigo-600 hover:bg-indigo-500 text-white'
       : 'sn-surface sn-muted border sn-border cursor-not-allowed'
   }`;
-  shareBtn.textContent = '系统分享备份 (支持文件/文本)';
+  shareBtn.textContent = '系统分享保存';
 
   const textContainer = document.createElement('div');
   textContainer.className = 'space-y-1.5 hidden sn-surface p-2.5 rounded-xl border sn-border';
 
   const textLabel = document.createElement('label');
-  textLabel.className = 'text-[10px] text-amber-500 font-bold font-mono block';
-  textLabel.textContent = '剪贴板受阻，请手动全选下方文本复制：';
+  textLabel.className = 'text-[11px] text-amber-500 font-semibold block';
+  textLabel.textContent = '请全选下方内容手动复制保存：';
 
   const manualArea = document.createElement('textarea');
-  manualArea.className = 'w-full h-24 sn-input border sn-border rounded-lg p-2 text-[10px] sn-text font-mono focus:outline-none focus:border-indigo-500';
+  manualArea.className = 'w-full h-24 sn-input border sn-border rounded-lg p-2 text-[11px] sn-text font-mono focus:outline-none focus:border-indigo-500';
   manualArea.readOnly = true;
   manualArea.value = data;
 
@@ -101,8 +277,8 @@ function showMobileExportHub(data: string, filename: string, mimeType: string) {
 
   const copyBtn = document.createElement('button');
   copyBtn.type = 'button';
-  copyBtn.className = 'w-full h-11 sn-elevated hover:opacity-90 sn-text border sn-border-strong rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition active:scale-95';
-  copyBtn.textContent = '一键复制备份数据到剪贴板';
+  copyBtn.className = 'w-full h-11 sn-elevated hover:border-indigo-500 sn-text border sn-border-strong rounded-xl text-xs font-semibold flex items-center justify-center transition';
+  copyBtn.textContent = '复制完整内容到剪贴板';
 
   const triggerCopy = async () => {
     try {
@@ -119,16 +295,14 @@ function showMobileExportHub(data: string, filename: string, mimeType: string) {
         document.execCommand('copy');
         document.body.removeChild(textArea);
       }
-
-      copyBtn.textContent = '复制成功！已写入系统剪贴板';
-      emitToast('success', '备份数据已复制到剪贴板，可粘贴保存为文本文件');
+      copyBtn.textContent = '已复制到剪贴板';
+      emitToast('success', '内容已复制到剪贴板');
       setTimeout(() => {
-        if (document.body.contains(modal)) document.body.removeChild(modal);
+        if (modal.parentNode) modal.parentNode.removeChild(modal);
       }, 500);
-    } catch (err) {
-      console.warn('Clipboard write failure, fallback to text display', err);
-      textContainer.style.display = 'block';
-      copyBtn.style.display = 'none';
+    } catch {
+      textContainer.classList.remove('hidden');
+      copyBtn.classList.add('hidden');
     }
   };
 
@@ -136,51 +310,37 @@ function showMobileExportHub(data: string, filename: string, mimeType: string) {
     shareBtn.onclick = async () => {
       try {
         shareBtn.textContent = '正在呼起系统分享...';
-
-        const file = new File([data], filename, { type: mimeType });
-        if (nav.canShare && nav.canShare({ files: [file] })) {
+        const fileBlob = new Blob([new TextEncoder().encode(data)], { type: mimeType });
+        const canFileShare = typeof File !== 'undefined' && nav.canShare;
+        if (canFileShare) {
           try {
-            await nav.share({
-              files: [file],
-              title: 'SovereignNote 数据备份',
-              text: '这是我的 SovereignNote 离线笔记本备份文件，请安全妥善保存。',
-            });
-            shareBtn.textContent = '分享成功';
-            setTimeout(() => {
-              if (document.body.contains(modal)) document.body.removeChild(modal);
-            }, 600);
-            return;
+            const file = new File([fileBlob], filename, { type: mimeType.split(';')[0] });
+            if (nav.canShare({ files: [file] })) {
+              await nav.share({ files: [file], title: filename });
+              if (modal.parentNode) modal.parentNode.removeChild(modal);
+              return;
+            }
           } catch (fileErr: any) {
-            if (fileErr.name === 'AbortError') {
-              shareBtn.textContent = '系统分享备份 (支持文件/文本)';
+            if (fileErr?.name === 'AbortError') {
+              shareBtn.textContent = '系统分享保存';
               return;
             }
           }
         }
-
-        const textBackup = data.length < 50000 ? data : JSON.stringify(JSON.parse(data));
-        await nav.share({
-          text: textBackup,
-          title: filename,
-        });
-
-        shareBtn.textContent = '分享成功';
-        setTimeout(() => {
-          if (document.body.contains(modal)) document.body.removeChild(modal);
-        }, 600);
+        await nav.share({ text: data, title: filename });
+        if (modal.parentNode) modal.parentNode.removeChild(modal);
       } catch (err: any) {
-        if (err.name === 'AbortError') {
-          shareBtn.textContent = '系统分享备份 (支持文件/文本)';
+        if (err?.name === 'AbortError') {
+          shareBtn.textContent = '系统分享保存';
           return;
         }
-        shareBtn.textContent = '分享不可用，已切换复制';
-        emitToast('info', '系统分享未完成，已自动切换至剪贴板复制');
+        emitToast('info', '系统分享不可用，已切换剪贴板复制');
         triggerCopy();
       }
     };
   } else {
     shareBtn.onclick = () => {
-      emitToast('info', '当前环境不支持系统分享，请使用下方剪贴板复制或下载');
+      emitToast('info', '当前环境不支持系统分享，请使用复制或文件下载');
     };
   }
 
@@ -188,28 +348,12 @@ function showMobileExportHub(data: string, filename: string, mimeType: string) {
 
   const downloadBtn = document.createElement('button');
   downloadBtn.type = 'button';
-  downloadBtn.className = 'w-full h-11 sn-surface hover:opacity-90 sn-text-secondary rounded-xl text-xs font-semibold flex items-center justify-center gap-2 transition active:scale-95 border sn-border';
-  downloadBtn.textContent = '触发标准文件下载 (PC 适用)';
+  downloadBtn.className = 'w-full h-11 sn-surface hover:border-indigo-500 sn-text-secondary rounded-xl text-xs font-semibold flex items-center justify-center transition border sn-border';
+  downloadBtn.textContent = '下载文件';
   downloadBtn.onclick = () => {
-    try {
-      const blob = new Blob([data], { type: mimeType });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = filename;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      setTimeout(() => URL.revokeObjectURL(url), 100);
-
-      downloadBtn.textContent = '已触发浏览器下载流';
-      setTimeout(() => {
-        downloadBtn.textContent = '触发标准文件下载 (PC 适用)';
-      }, 2500);
-    } catch (err) {
-      console.error('Download failure:', err);
-      emitToast('error', '触发文件下载失败，请改用复制备份');
-    }
+    const blob = new Blob([new TextEncoder().encode(data)], { type: mimeType });
+    const ok = triggerAnchorDownload(blob, filename);
+    downloadBtn.textContent = ok ? '已开始下载' : '下载失败，请改用复制';
   };
 
   buttonStack.appendChild(shareBtn);
@@ -218,17 +362,12 @@ function showMobileExportHub(data: string, filename: string, mimeType: string) {
   card.appendChild(buttonStack);
   card.appendChild(textContainer);
 
-  const webdavNotice = document.createElement('div');
-  webdavNotice.className = 'text-[10px] sn-muted text-center leading-relaxed';
-  webdavNotice.textContent = '提示：在设置中配置 WebDAV 或 FTP 中继，可自动完成多端备份。';
-  card.appendChild(webdavNotice);
-
   const closeBtn = document.createElement('button');
   closeBtn.type = 'button';
-  closeBtn.className = 'w-full h-10 bg-transparent hover:opacity-80 sn-muted hover:sn-text rounded-xl text-xs font-bold transition mt-1';
+  closeBtn.className = 'w-full h-10 bg-transparent sn-muted hover:sn-text rounded-xl text-xs font-semibold transition mt-1';
   closeBtn.textContent = '关闭';
   closeBtn.onclick = () => {
-    if (document.body.contains(modal)) document.body.removeChild(modal);
+    if (modal.parentNode) modal.parentNode.removeChild(modal);
   };
   card.appendChild(closeBtn);
 

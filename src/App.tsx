@@ -8,6 +8,15 @@ import MainArea from './components/MainArea';
 import { getLocalNotes, saveLocalNotes, syncWithBackend, getApiBaseUrl, addSyncLog } from './lib/api';
 import { safeStorage } from './utils/safeStorage';
 import { emitToast } from './components/UiFeedback';
+import { universalExport, universalExportBinary } from './utils/export';
+import {
+  cleanMarkdownLineForTitle,
+  deriveNoteTitle,
+  isPlaceholderTitle,
+  parseBackupJsonPayload,
+  readFileAsTextSafe,
+  sanitizeImportedNote,
+} from './utils/noteTitle';
 
 function generateUUID(): string {
   return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
@@ -100,7 +109,6 @@ export default function App() {
 
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
   const [selectedFolder, setSelectedFolder] = useState<string | null>(null);
-  const [activeTool, setActiveTool] = useState<string>('backup');
   const [activeSettingsTab, setActiveSettingsTab] = useState<SettingsTab>('general');
 
   useEffect(() => {
@@ -434,10 +442,11 @@ export default function App() {
 
   function handleCreateNote(initialTitle?: string, initialContent?: string, folder?: string, extraFields?: Partial<Note>) {
     const now = Date.now();
+    const cleanTitle = initialTitle && !isPlaceholderTitle(initialTitle) ? initialTitle.trim() : '';
     const newNote: Note = {
       id: generateUUID(),
-      title: initialTitle || '无标题笔记',
-      content: initialContent || '# 无标题笔记\n\n开始写作...',
+      title: cleanTitle,
+      content: initialContent ?? '',
       type: 'markdown',
       created_at: now,
       updated_at: now,
@@ -466,139 +475,376 @@ export default function App() {
     }
   }
 
-  // Export full backup using Rust Time Machine Backend
+  // Export full SQLite .db snapshot (primary v4.0.0 backup format)
   async function handleExportDatabase() {
+    const dateStr = new Date().toISOString().slice(0, 10);
+    const filename = `sovereign_backup_${dateStr}.db`;
     try {
-      const response = await fetch(`${getApiBaseUrl()}/backup/manual`, {
-        method: 'POST'
-      });
-      if (!response.ok) {
-        throw new Error('Failed to create manual backup');
+      const response = await fetch(`${getApiBaseUrl()}/backup/export-db`);
+      if (response.ok) {
+        const buffer = await response.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+        if (bytes.byteLength < 100) {
+          throw new Error('导出的数据库文件为空');
+        }
+        await universalExportBinary(bytes, filename, 'application/octet-stream', 'backup');
+        return;
       }
-      const data = await response.json();
-      if (data.file) {
-        window.location.href = `${getApiBaseUrl()}/backup/download/${data.file}`;
+
+      // Fallback for older Rust kernels exposing /backup/manual + /backup/download/:file
+      const manualRes = await fetch(`${getApiBaseUrl()}/backup/manual`, { method: 'POST' });
+      if (!manualRes.ok) {
+        throw new Error(`本地内核服务不可用 (HTTP ${response.status})`);
       }
-    } catch (e) {
-      emitToast('error', `备份导出失败: ${String(e)}`);
+      const data = await manualRes.json();
+      if (!data?.file) {
+        throw new Error('未返回有效的备份文件名');
+      }
+      const dlRes = await fetch(`${getApiBaseUrl()}/backup/download/${encodeURIComponent(data.file)}`);
+      if (!dlRes.ok) {
+        throw new Error(`下载备份文件失败 (HTTP ${dlRes.status})`);
+      }
+      const bytes = new Uint8Array(await dlRes.arrayBuffer());
+      await universalExportBinary(bytes, data.file, 'application/octet-stream', 'backup');
+    } catch (e: any) {
+      emitToast('error', `SQLite 数据库导出失败：${e?.message || e}。若当前为纯前端/离线环境，请使用「导出 JSON 快照」。`);
     }
   }
 
-  // Import full database from JSON content
+  // Export full JSON snapshot (works offline on every platform without blank files)
+  async function handleExportJsonBackup() {
+    const dateStr = new Date().toISOString().slice(0, 10);
+    const filename = `sovereign_backup_${dateStr}.json`;
+    const payload = {
+      format: 'sovereignnote-json-backup',
+      version: '4.0.0',
+      exportedAt: new Date().toISOString(),
+      notes,
+      customEvents,
+      customFestivals,
+      independentTags,
+      noteTagsMap,
+      fontSizeLevel,
+    };
+    const jsonText = JSON.stringify(payload, null, 2);
+    await universalExport(jsonText, filename, 'application/json', 'export');
+  }
+
+  function mergeNotesListLww(incoming: Note[], existing: Note[]): Note[] {
+    const uniqueMap: Record<string, Note> = {};
+    for (const n of existing) {
+      uniqueMap[n.id] = n;
+    }
+    for (const raw of incoming) {
+      const n = sanitizeImportedNote(raw);
+      if (!n) continue;
+      if (!uniqueMap[n.id] || n.updated_at >= uniqueMap[n.id].updated_at) {
+        uniqueMap[n.id] = n;
+      }
+    }
+    return Object.values(uniqueMap).sort((a, b) => b.updated_at - a.updated_at);
+  }
+
+  // Import full database from JSON text safely
   function handleImportDatabase(jsonData: string) {
     try {
-      const parsed = JSON.parse(jsonData);
-      let notesToImport: Note[] | null = null;
-      let parsedObj: any = parsed;
+      const parsed = parseBackupJsonPayload(jsonData);
+      const finalNotes = mergeNotesListLww(parsed.notes, notes);
+      setNotes(finalNotes);
+      saveLocalNotes(finalNotes);
 
-      if (parsedObj.notes && Array.isArray(parsedObj.notes)) {
-        notesToImport = parsedObj.notes;
-      } else if (Array.isArray(parsedObj)) {
-        // Fallback for raw note array exports
-        notesToImport = parsedObj;
-        parsedObj = {}; // No other config metadata available
-      } else if (parsedObj.id && parsedObj.created_at) {
-         // Fallback for single note export
-         notesToImport = [parsedObj];
-         parsedObj = {};
+      if (parsed.customEvents) {
+        setCustomEvents(parsed.customEvents);
       }
-
-      if (notesToImport) {
-        // Merge notes using LWW algorithm
-        const merged = [...notesToImport, ...notes];
-        // Ensure no duplicate IDs by using newest updated_at
-        const uniqueMap: Record<string, Note> = {};
-        for (const n of merged) {
-          if (!uniqueMap[n.id] || n.updated_at > uniqueMap[n.id].updated_at) {
-            uniqueMap[n.id] = n;
-          }
-        }
-        const finalNotes = Object.values(uniqueMap);
-        setNotes(finalNotes);
-        saveLocalNotes(finalNotes);
-
-        if (parsedObj.customEvents && Array.isArray(parsedObj.customEvents)) {
-          setCustomEvents(parsedObj.customEvents);
-        }
-        if (parsedObj.webdavConfig) {
-          setWebdavConfig(parsedObj.webdavConfig);
-        }
-        if (parsedObj.fontSizeLevel) {
-          setFontSizeLevel(parsedObj.fontSizeLevel);
-        }
-        if (parsedObj.customFestivals) {
-          setCustomFestivals(parsedObj.customFestivals);
-        }
-        if (parsedObj.independentTags && Array.isArray(parsedObj.independentTags)) {
-          setIndependentTags(parsedObj.independentTags);
-        }
-        if (parsedObj.noteTagsMap && typeof parsedObj.noteTagsMap === 'object') {
-          setNoteTagsMap(parsedObj.noteTagsMap);
-        }
-        emitToast('success', '数据库同步备份导入成功');
-      } else {
-        emitToast('error', '导入失败：JSON 格式不兼容，缺少核心 notes 数据库');
+      if (parsed.webdavConfig) {
+        setWebdavConfig(parsed.webdavConfig);
       }
+      if (typeof parsed.fontSizeLevel === 'number') {
+        setFontSizeLevel(parsed.fontSizeLevel);
+      }
+      if (parsed.customFestivals) {
+        setCustomFestivals(parsed.customFestivals);
+      }
+      if (parsed.independentTags) {
+        setIndependentTags(Array.from(new Set([...independentTags, ...parsed.independentTags])));
+      }
+      if (parsed.noteTagsMap) {
+        setNoteTagsMap({ ...noteTagsMap, ...parsed.noteTagsMap });
+      }
+      if (!activeNoteId && finalNotes.length > 0) {
+        const firstActive = finalNotes.find((n) => !n.deleted);
+        if (firstActive) setActiveNoteId(firstActive.id);
+      }
+      emitToast('success', `备份恢复成功，已合并 ${parsed.notes.length} 条记录`);
     } catch (e: any) {
-      emitToast('error', `导入解析错误: ${e.message}`);
+      emitToast('error', `备份文件解析失败：${e?.message || e}`);
     }
   }
 
-  // Batch import notes from diverse formats
-  const handleImportNotesFromFiles = async (files: FileList | File[]) => {
-    const now = Date.now();
-    const newNotes: Note[] = [];
-    
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i];
-      const text = await file.text();
-      let title = file.name.replace(/\.[^/.]+$/, ""); // strip extension
-      let content = text;
+  // Unified crash-safe backup file importer (.db / .json / .zip)
+  async function handleImportBackupFile(file: File) {
+    if (!file) return;
+    const lowerName = file.name.toLowerCase();
 
-      if (file.name.endsWith('.json')) {
-        try {
-          const parsed = JSON.parse(text);
-          if (Array.isArray(parsed)) {
-            // Merge batch
-            const merged = [...parsed, ...notes];
-            setNotes(merged);
-            saveLocalNotes(merged);
-            emitToast('success', `成功导入 ${parsed.length} 条笔记`);
-            continue;
-          } else if (parsed.title && parsed.content) {
-            title = parsed.title;
-            content = parsed.content;
-          }
-        } catch (e) {
-          console.error("JSON parse error:", e);
-        }
-      } else if (file.name.endsWith('.html')) {
-        const parser = new DOMParser();
-        const doc = parser.parseFromString(text, 'text/html');
-        content = doc.body.innerText || doc.body.textContent || text;
-      } else if (file.name.endsWith('.md')) {
-        const match = text.match(/^#\s+(.+)$/m);
-        if (match) {
-          title = match[1].trim();
-        }
-      }
-
-      newNotes.push({
-        id: generateUUID(),
-        title,
-        content,
-        created_at: now,
-        updated_at: now,
-        deleted: false,
-      });
+    if (file.size === 0) {
+      emitToast('error', '所选备份文件为空（0 字节），无法导入');
+      return;
     }
 
-    if (newNotes.length > 0) {
-      const updated = [...newNotes, ...notes];
-      setNotes(updated);
-      saveLocalNotes(updated);
-      setActiveNoteId(newNotes[0].id);
-      emitToast('success', `已成功批量导入 ${newNotes.length} 条笔记`);
+    try {
+      if (lowerName.endsWith('.json') || lowerName.endsWith('.txt')) {
+        const text = await readFileAsTextSafe(file);
+        handleImportDatabase(text);
+        return;
+      }
+
+      if (lowerName.endsWith('.db') || lowerName.endsWith('.sqlite') || lowerName.endsWith('.zip')) {
+        const formData = new FormData();
+        formData.append('file', file, file.name);
+
+        const res = await fetch(`${getApiBaseUrl()}/backup/import`, {
+          method: 'POST',
+          body: formData,
+        });
+
+        let payload: any = null;
+        try {
+          payload = await res.json();
+        } catch {
+          payload = null;
+        }
+
+        if (!res.ok || (payload && payload.success === false)) {
+          throw new Error(payload?.error || payload?.message || `服务器返回 HTTP ${res.status}`);
+        }
+
+        // Refresh notes immediately via LWW sync
+        const synced = await syncWithBackend();
+        if (synced.success) {
+          const purelyNotes = synced.notes.filter((n) => n.id !== '__SOVEREIGN_APP_STATE__');
+          setNotes(purelyNotes);
+          saveLocalNotes(purelyNotes);
+          const firstActive = purelyNotes.find((n) => !n.deleted);
+          if (firstActive) setActiveNoteId(firstActive.id);
+        }
+        emitToast('success', payload?.message || `已从「${file.name}」安全合并备份数据`);
+        return;
+      }
+
+      // Unknown extension: try sniffing JSON text safely
+      const snippet = await readFileAsTextSafe(file);
+      handleImportDatabase(snippet);
+    } catch (err: any) {
+      emitToast('error', `导入备份失败：${err?.message || err}`);
+    }
+  }
+
+  // Batch & folder Markdown importer with hierarchical folder tags and duplicate handling
+  const handleImportNotesFromFiles = async (
+    files: FileList | File[],
+    options?: { duplicateMode?: 'update' | 'skip' }
+  ) => {
+    const duplicateMode = options?.duplicateMode || 'update';
+    const fileList = Array.from(files || []);
+    if (fileList.length === 0) return;
+
+    const now = Date.now();
+    const workingNotes = [...notes];
+    const indexByTitle = new Map<string, number>();
+    workingNotes.forEach((n, idx) => {
+      if (!n.deleted) {
+        const key = deriveNoteTitle(n).toLowerCase();
+        if (key && !indexByTitle.has(key)) {
+          indexByTitle.set(key, idx);
+        }
+      }
+    });
+
+    const nextIndependentTags = new Set<string>(independentTags);
+    const nextNoteTagsMap: Record<string, string[]> = { ...noteTagsMap };
+    const newlyCreatedIds: string[] = [];
+
+    let addedCount = 0;
+    let updatedCount = 0;
+    let skippedCount = 0;
+    let errorCount = 0;
+    const prevTagSize = nextIndependentTags.size;
+
+    for (const file of fileList) {
+      const lower = file.name.toLowerCase();
+      const isSupported =
+        lower.endsWith('.md') ||
+        lower.endsWith('.markdown') ||
+        lower.endsWith('.txt') ||
+        lower.endsWith('.html') ||
+        lower.endsWith('.htm') ||
+        lower.endsWith('.json');
+      if (!isSupported) {
+        skippedCount++;
+        continue;
+      }
+
+      try {
+        const text = await readFileAsTextSafe(file);
+        const relPath = ((file as any).webkitRelativePath || '').replace(/\\/g, '/').trim();
+        let folderTag: string | undefined;
+        let folderName: string | undefined;
+        if (relPath.includes('/')) {
+          const parts = relPath.split('/').filter(Boolean);
+          parts.pop(); // remove filename
+          if (parts.length > 0) {
+            // Limit hierarchy depth to 6 levels matching tag tree
+            const cleanParts = parts
+              .slice(0, 6)
+              .map((p: string) => p.replace(/[#\s]+/g, '_').trim())
+              .filter(Boolean);
+            if (cleanParts.length > 0) {
+              folderTag = cleanParts.join('/');
+              folderName = cleanParts[cleanParts.length - 1];
+              let acc = '';
+              for (const seg of cleanParts) {
+                acc = acc ? `${acc}/${seg}` : seg;
+                nextIndependentTags.add(acc);
+              }
+            }
+          }
+        }
+
+        if (lower.endsWith('.json')) {
+          const parsed = parseBackupJsonPayload(text);
+          for (const rawNote of parsed.notes) {
+            const normalizedTitle = deriveNoteTitle(rawNote);
+            const titleKey = normalizedTitle.toLowerCase();
+            const existingIdx = indexByTitle.get(titleKey);
+            if (existingIdx !== undefined && duplicateMode === 'skip') {
+              skippedCount++;
+              continue;
+            }
+            if (existingIdx !== undefined && duplicateMode === 'update') {
+              const target = workingNotes[existingIdx];
+              workingNotes[existingIdx] = {
+                ...target,
+                title: isPlaceholderTitle(rawNote.title) ? normalizedTitle : rawNote.title,
+                content: rawNote.content,
+                folder: folderName || rawNote.folder || target.folder,
+                updated_at: now,
+              };
+              if (folderTag) {
+                nextNoteTagsMap[target.id] = Array.from(new Set([...(nextNoteTagsMap[target.id] || []), folderTag]));
+              }
+              updatedCount++;
+            } else {
+              const newItem: Note = {
+                ...rawNote,
+                id: workingNotes.some((x) => x.id === rawNote.id) ? generateUUID() : rawNote.id,
+                folder: folderName || rawNote.folder,
+                updated_at: now,
+                deleted: false,
+              };
+              workingNotes.push(newItem);
+              indexByTitle.set(titleKey, workingNotes.length - 1);
+              newlyCreatedIds.push(newItem.id);
+              if (folderTag) {
+                nextNoteTagsMap[newItem.id] = Array.from(new Set([...(nextNoteTagsMap[newItem.id] || []), folderTag]));
+              }
+              addedCount++;
+            }
+          }
+          continue;
+        }
+
+        let content = text.replace(/^\uFEFF/, '');
+        let title = file.name.replace(/\.[^/.]+$/, '').trim();
+
+        if (lower.endsWith('.html') || lower.endsWith('.htm')) {
+          const parser = new DOMParser();
+          const doc = parser.parseFromString(content, 'text/html');
+          content = doc.body?.innerText || doc.body?.textContent || content;
+        } else if (lower.endsWith('.md') || lower.endsWith('.markdown')) {
+          const lines = content.split(/\r?\n/);
+          const h1Line = lines.find((line) => /^#\s+/.test(line.trim()));
+          if (h1Line) {
+            const candidate = cleanMarkdownLineForTitle(h1Line);
+            if (candidate && !isPlaceholderTitle(candidate)) {
+              title = candidate.slice(0, 60);
+            }
+          }
+        }
+
+        const effectiveTitle = isPlaceholderTitle(title)
+          ? deriveNoteTitle({ title: '', content, type: 'markdown' })
+          : title;
+        const titleKey = effectiveTitle.toLowerCase();
+        const matchIdx = workingNotes.findIndex(
+          (n) => !n.deleted && deriveNoteTitle(n).toLowerCase() === titleKey
+        );
+
+        if (matchIdx >= 0) {
+          if (duplicateMode === 'skip') {
+            skippedCount++;
+            continue;
+          }
+          const existing = workingNotes[matchIdx];
+          workingNotes[matchIdx] = {
+            ...existing,
+            title: effectiveTitle,
+            content,
+            folder: folderName || existing.folder,
+            updated_at: now,
+          };
+          if (folderTag) {
+            nextNoteTagsMap[existing.id] = Array.from(
+              new Set([...(nextNoteTagsMap[existing.id] || []), folderTag])
+            );
+          }
+          updatedCount++;
+        } else {
+          const newId = generateUUID();
+          workingNotes.push({
+            id: newId,
+            title: effectiveTitle,
+            content,
+            type: 'markdown',
+            folder: folderName,
+            created_at: now,
+            updated_at: now,
+            deleted: false,
+          });
+          newlyCreatedIds.push(newId);
+          if (folderTag) {
+            nextNoteTagsMap[newId] = [folderTag];
+          }
+          addedCount++;
+        }
+      } catch (err) {
+        console.warn('Failed to import file:', file.name, err);
+        errorCount++;
+      }
+    }
+
+    if (addedCount > 0 || updatedCount > 0) {
+      const sorted = [...workingNotes].sort((a, b) => b.updated_at - a.updated_at);
+      setNotes(sorted);
+      saveLocalNotes(sorted);
+      setIndependentTags(Array.from(nextIndependentTags));
+      setNoteTagsMap(nextNoteTagsMap);
+      if (newlyCreatedIds.length > 0) {
+        setActiveNoteId(newlyCreatedIds[newlyCreatedIds.length - 1]);
+      }
+    }
+
+    const tagsAdded = Math.max(0, nextIndependentTags.size - prevTagSize);
+    const summaryParts: string[] = [];
+    if (addedCount > 0) summaryParts.push(`新增 ${addedCount} 篇`);
+    if (updatedCount > 0) summaryParts.push(`更新 ${updatedCount} 篇`);
+    if (skippedCount > 0) summaryParts.push(`跳过 ${skippedCount} 个`);
+    if (tagsAdded > 0) summaryParts.push(`生成 ${tagsAdded} 个层级标签`);
+    if (errorCount > 0) summaryParts.push(`失败 ${errorCount} 个`);
+
+    if (summaryParts.length === 0) {
+      emitToast('info', '未找到可导入的 Markdown / 文本文件');
+    } else {
+      emitToast(errorCount > 0 && addedCount === 0 && updatedCount === 0 ? 'error' : 'success', `导入完成：${summaryParts.join('，')}`);
     }
   };
 
@@ -648,8 +894,6 @@ export default function App() {
         handleExportDatabase={handleExportDatabase}
         handleImportDatabase={handleImportDatabase}
         handleImportNotesFromFiles={handleImportNotesFromFiles}
-        activeTool={activeTool}
-        setActiveTool={setActiveTool}
         independentTags={independentTags}
         setIndependentTags={setIndependentTags}
         noteTagsMap={noteTagsMap}
@@ -680,15 +924,15 @@ export default function App() {
         setActiveNoteId={setActiveNoteId}
         setNavState={setNavState}
         handleExportDatabase={handleExportDatabase}
+        handleExportJsonBackup={handleExportJsonBackup}
         handleImportDatabase={handleImportDatabase}
+        handleImportBackupFile={handleImportBackupFile}
         isPartitionOpen={isPartitionOpen}
         setIsPartitionOpen={setIsPartitionOpen}
         themeMode={themeMode}
         setThemeMode={setThemeMode}
         deviceProfile={deviceProfile}
         applyDevicePreset={applyDevicePreset}
-        activeTool={activeTool}
-        setActiveTool={setActiveTool}
         independentTags={independentTags}
         setIndependentTags={setIndependentTags}
         noteTagsMap={noteTagsMap}

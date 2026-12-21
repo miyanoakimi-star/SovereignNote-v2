@@ -4,6 +4,7 @@ import { CalendarEvent, NavState, Note } from '../types';
 import { getLunarInfo } from '../utils/lunar';
 import { safeStorage } from '../utils/safeStorage';
 import { universalExport } from '../utils/export';
+import { deriveNoteTitle } from '../utils/noteTitle';
 
 interface CalendarViewProps {
   navState: NavState;
@@ -440,7 +441,7 @@ export default function CalendarView({
                           className="p-2.5 bg-indigo-500/10 rounded-lg border border-indigo-500/20 flex items-center justify-between gap-2 text-xs"
                         >
                           <span className="font-medium text-indigo-500 truncate">
-                            关联笔记：{note.title || '无标题'}
+                            关联笔记：{deriveNoteTitle(note)}
                           </span>
                           <button
                             type="button"
@@ -485,7 +486,7 @@ export default function CalendarView({
                           .filter((n) => !n.deleted)
                           .map((n) => (
                             <option key={n.id} value={n.id}>
-                              {n.title || '无标题'}
+                              {deriveNoteTitle(n)}
                             </option>
                           ))}
                       </select>

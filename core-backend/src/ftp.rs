@@ -214,6 +214,16 @@ impl FtpStorageProvider {
         config: &FtpConfig,
         content: Vec<u8>
     ) -> Result<(), String> {
+        Self::upload_sync_file(pool, session_id, config, "sovereign_backup.db", content).await
+    }
+
+    pub async fn upload_sync_file(
+        pool: &DbPool,
+        session_id: Option<&str>,
+        config: &FtpConfig,
+        filename: &str,
+        content: Vec<u8>
+    ) -> Result<(), String> {
         let host = if config.host.contains(':') {
             config.host.clone()
         } else {
@@ -228,7 +238,7 @@ impl FtpStorageProvider {
             let _ = add_sync_log_detailed(pool, session_id, protocol, Some("connect"), "ERROR", &err_msg);
             err_msg
         })?;
-        let _ = add_sync_log_detailed(pool, session_id, protocol, Some("connect"), "SUCCESS", "物理层套接字 TCP 链路握手完成，开始传输加密安全会话协定。");
+        let _ = add_sync_log_detailed(pool, session_id, protocol, Some("connect"), "SUCCESS", "物理层套接字 TCP 链路握手完成。");
 
         let _ = add_sync_log_detailed(pool, session_id, protocol, Some("login"), "INFO", &format!("向 FTP 网关发送登录令牌。用户名: '{}'", config.user));
         if let Err(e) = client.login(&config.user, &config.pass).await {
@@ -236,44 +246,44 @@ impl FtpStorageProvider {
             let _ = add_sync_log_detailed(pool, session_id, protocol, Some("login"), "ERROR", &err_msg);
             return Err(err_msg);
         }
-        let _ = add_sync_log_detailed(pool, session_id, protocol, Some("login"), "SUCCESS", "FTP 双向身份令牌安全验证已核准通过，开始申请分配数据端口。");
+        let _ = add_sync_log_detailed(pool, session_id, protocol, Some("login"), "SUCCESS", "FTP 身份验证已通过，正在准备数据端口。");
         
         // 测试数据通道是否正常
-        let _ = add_sync_log_detailed(pool, session_id, protocol, Some("list"), "INFO", "提交 LIST 侦测指令，校验宿主机远程文件系统访问权及主动/被动模式是否通畅。");
+        let _ = add_sync_log_detailed(pool, session_id, protocol, Some("list"), "INFO", "提交 LIST 侦测指令，校验远程目录访问权限。");
         match client.safe_list().await {
             Ok(list) => {
-                let _ = add_sync_log_detailed(pool, session_id, protocol, Some("list"), "SUCCESS", &format!("目录探测顺利！已成功定位当前会话节点中的 {} 个底层文件对象。", list.len()));
+                let _ = add_sync_log_detailed(pool, session_id, protocol, Some("list"), "SUCCESS", &format!("目录探测顺利！当前目录共 {} 项。", list.len()));
             }
             Err(e) => {
-                let err_msg = format!("LIST 命令异常 (常见于内网多路复用防火墙拦截、或无PASV备用端口限流): {}", e);
+                let err_msg = format!("LIST 命令异常 (常见于防火墙或 PASV 端口限制): {}", e);
                 let _ = add_sync_log_detailed(pool, session_id, protocol, Some("list"), "WARN", &err_msg);
             }
         }
 
         // 切目录
         if !config.path.trim().is_empty() {
-            let _ = add_sync_log_detailed(pool, session_id, protocol, Some("cwd"), "INFO", &format!("发出 CWD/CD 命令跳转到目标文件归档绝对路径: '{}'", config.path));
+            let _ = add_sync_log_detailed(pool, session_id, protocol, Some("cwd"), "INFO", &format!("切换到远程目录: '{}'", config.path));
 
             if let Err(e) = client.cwd(&config.path).await {
-                let err_msg = format!("在多级云盘结构寻找路径失败 '{}', 校验该服务器远程路径是否存在。异常：{}", config.path, e);
+                let err_msg = format!("切换远程目录失败 '{}': {}", config.path, e);
                 let _ = add_sync_log_detailed(pool, session_id, protocol, Some("cwd"), "ERROR", &err_msg);
                 return Err(err_msg);
             }
 
-            let _ = add_sync_log_detailed(pool, session_id, protocol, Some("cwd"), "SUCCESS", &format!("已完成远程路径绑定，当前工作指针定位在: '{}'", config.path));
+            let _ = add_sync_log_detailed(pool, session_id, protocol, Some("cwd"), "SUCCESS", &format!("已进入目标目录: '{}'", config.path));
         }
         
-        let _ = add_sync_log_detailed(pool, session_id, protocol, Some("upload"), "INFO", &format!("开始写入和封包。目标文件：sovereign_backup.json，待同步负载：{} 字节。", content.len()));
+        let _ = add_sync_log_detailed(pool, session_id, protocol, Some("upload"), "INFO", &format!("开始上传备份文件：{}（{} 字节）", filename, content.len()));
 
         let mut slice = &content[..];
-        if let Err(e) = client.put_file("sovereign_backup.json", &mut slice).await {
-            let err_msg = format!("FTP 写入 sovereign_backup.json 握手断连: {}", e);
+        if let Err(e) = client.put_file(filename, &mut slice).await {
+            let err_msg = format!("FTP 写入 {} 失败: {}", filename, e);
             let _ = add_sync_log_detailed(pool, session_id, protocol, Some("upload"), "ERROR", &err_msg);
             return Err(err_msg);
         }
 
-        let _ = add_sync_log_detailed(pool, session_id, protocol, Some("upload"), "SUCCESS", "数据已完成全比特安全推流，覆盖成功写入宿主机闪存介质。");
-        let _ = add_sync_log_detailed(pool, session_id, protocol, Some("end"), "SUCCESS", "增量/全量 FTP 热备份冷归档已宣告圆满结束！");
+        let _ = add_sync_log_detailed(pool, session_id, protocol, Some("upload"), "SUCCESS", &format!("备份文件 {} 上传完成。", filename));
+        let _ = add_sync_log_detailed(pool, session_id, protocol, Some("end"), "SUCCESS", "FTP 备份上传任务完成！");
 
         let _ = client.quit().await;
         Ok(())
@@ -283,6 +293,15 @@ impl FtpStorageProvider {
         pool: &DbPool,
         session_id: Option<&str>,
         config: &FtpConfig
+    ) -> Result<Option<Vec<u8>>, String> {
+        Self::download_sync_file(pool, session_id, config, "sovereign_backup.db").await
+    }
+
+    pub async fn download_sync_file(
+        pool: &DbPool,
+        session_id: Option<&str>,
+        config: &FtpConfig,
+        filename: &str,
     ) -> Result<Option<Vec<u8>>, String> {
         let host = if config.host.contains(':') {
             config.host.clone()
@@ -298,7 +317,7 @@ impl FtpStorageProvider {
             let _ = add_sync_log_detailed(pool, session_id, protocol, Some("connect"), "ERROR", &err_msg);
             err_msg
         })?;
-        let _ = add_sync_log_detailed(pool, session_id, protocol, Some("connect"), "SUCCESS", "物理层套接字 TCP 链路握手完成，开始传输加密安全会话协定。");
+        let _ = add_sync_log_detailed(pool, session_id, protocol, Some("connect"), "SUCCESS", "物理层套接字 TCP 链路握手完成。");
 
         let _ = add_sync_log_detailed(pool, session_id, protocol, Some("login"), "INFO", &format!("向 FTP 网关发送登录令牌。用户名: '{}'", config.user));
         if let Err(e) = client.login(&config.user, &config.pass).await {
@@ -306,55 +325,54 @@ impl FtpStorageProvider {
             let _ = add_sync_log_detailed(pool, session_id, protocol, Some("login"), "ERROR", &err_msg);
             return Err(err_msg);
         }
-        let _ = add_sync_log_detailed(pool, session_id, protocol, Some("login"), "SUCCESS", "FTP 双向身份令牌安全验证已核准通过，开始申请分配数据端口。");
+        let _ = add_sync_log_detailed(pool, session_id, protocol, Some("login"), "SUCCESS", "FTP 身份验证已通过。");
 
         // 测试数据通道是否正常
-        let _ = add_sync_log_detailed(pool, session_id, protocol, Some("list"), "INFO", "提交 LIST 侦测指令，校验宿主机远程文件系统访问权及主动/被动模式是否通畅。");
+        let _ = add_sync_log_detailed(pool, session_id, protocol, Some("list"), "INFO", "提交 LIST 侦测指令，校验远程目录访问权限。");
         match client.safe_list().await {
             Ok(list) => {
-                let _ = add_sync_log_detailed(pool, session_id, protocol, Some("list"), "SUCCESS", &format!("目录探测顺利！已成功定位当前会话节点中的 {} 个底层文件对象。", list.len()));
+                let _ = add_sync_log_detailed(pool, session_id, protocol, Some("list"), "SUCCESS", &format!("目录探测顺利！当前目录共 {} 项。", list.len()));
             }
             Err(e) => {
-                let err_msg = format!("LIST 命令异常 (常见于内网多路复用防火墙拦截、或无PASV备用端口限流): {}", e);
+                let err_msg = format!("LIST 命令异常: {}", e);
                 let _ = add_sync_log_detailed(pool, session_id, protocol, Some("list"), "WARN", &err_msg);
             }
         }
 
         // 切目录
         if !config.path.trim().is_empty() {
-            let _ = add_sync_log_detailed(pool, session_id, protocol, Some("cwd"), "INFO", &format!("发出 CWD/CD 命令跳转到目标文件归档绝对路径: '{}'", config.path));
+            let _ = add_sync_log_detailed(pool, session_id, protocol, Some("cwd"), "INFO", &format!("切换到远程目录: '{}'", config.path));
 
             if let Err(e) = client.cwd(&config.path).await {
-                let err_msg = format!("在多级云盘结构寻找路径失败 '{}', 校验该服务器远程路径是否存在。异常：{}", config.path, e);
+                let err_msg = format!("切换远程目录失败 '{}': {}", config.path, e);
                 let _ = add_sync_log_detailed(pool, session_id, protocol, Some("cwd"), "ERROR", &err_msg);
                 return Err(err_msg);
             }
 
-            let _ = add_sync_log_detailed(pool, session_id, protocol, Some("cwd"), "SUCCESS", &format!("已完成远程路径绑定，当前工作指针定位在: '{}'", config.path));
+            let _ = add_sync_log_detailed(pool, session_id, protocol, Some("cwd"), "SUCCESS", &format!("已进入目标目录: '{}'", config.path));
         }
         
-        let _ = add_sync_log_detailed(pool, session_id, protocol, Some("download"), "INFO", "向远端磁盘发出 RETR 镜像提取请求，搜寻文件：sovereign_backup.json");
+        let _ = add_sync_log_detailed(pool, session_id, protocol, Some("download"), "INFO", &format!("正在拉取远端备份文件：{}", filename));
 
-        match client.stream.retr_as_stream("sovereign_backup.json").await {
+        match client.stream.retr_as_stream(filename).await {
             Ok(mut data_stream) => {
                 use futures_util::io::AsyncReadExt;
                 let mut buffer = Vec::new();
                 if let Err(e) = data_stream.read_to_end(&mut buffer).await {
                     let _ = client.quit().await;
-                    let err_msg = format!("文件传输信道意外崩溃，部分字节获取丢失: {}", e);
+                    let err_msg = format!("文件传输信道意外中断: {}", e);
                     let _ = add_sync_log_detailed(pool, session_id, protocol, Some("download"), "ERROR", &err_msg);
                     return Err(err_msg);
                 }
                 
                 if let Err(e) = client.stream.finalize_retr_stream(data_stream).await {
                     let _ = client.quit().await;
-                    let err_msg = format!("关闭和校验提取文件句柄失败: {}", e);
+                    let err_msg = format!("关闭并校验提取文件句柄失败: {}", e);
                     let _ = add_sync_log_detailed(pool, session_id, protocol, Some("download"), "ERROR", &err_msg);
                     return Err(err_msg);
                 }
                 
-                let _ = add_sync_log_detailed(pool, session_id, protocol, Some("download"), "SUCCESS", &format!("FTP 节点数据已被完美解包拉回本地内存中！共拉回: {} 字节。", buffer.len()));
-                let _ = add_sync_log_detailed(pool, session_id, protocol, Some("end"), "SUCCESS", "FTP 双向备份拉取拉回操作成功声明完成。");
+                let _ = add_sync_log_detailed(pool, session_id, protocol, Some("download"), "SUCCESS", &format!("成功拉回 {}（{} 字节）。", filename, buffer.len()));
 
                 let _ = client.quit().await;
                 Ok(Some(buffer))
@@ -363,11 +381,10 @@ impl FtpStorageProvider {
                 let _ = client.quit().await;
                 let err_msg = e.to_string();
                 if err_msg.contains("550") || err_msg.contains("not found") || err_msg.contains("No such file") || err_msg.contains("not exist") {
-                    let _ = add_sync_log_detailed(pool, session_id, protocol, Some("download"), "WARN", "未在远程 FTP 指定服务器目录匹配到备份归档卷 (sovereign_backup.json)，判定为首次同步初始化阶段，开启冷初始化模式。");
-                    let _ = add_sync_log_detailed(pool, session_id, protocol, Some("end"), "SUCCESS", "远端未建库，已无损建立逻辑终点，开始转入本地数据就地合流进程。");
+                    let _ = add_sync_log_detailed(pool, session_id, protocol, Some("download"), "WARN", &format!("未在远程目录找到备份文件 {}", filename));
                     Ok(None)
                 } else {
-                    let full_err = format!("主机在下发 RETR 命令时网络闪退或断链: {}", err_msg);
+                    let full_err = format!("RETR 命令失败 ({}): {}", filename, err_msg);
                     let _ = add_sync_log_detailed(pool, session_id, protocol, Some("download"), "ERROR", &full_err);
                     Err(full_err)
                 }
@@ -406,7 +423,7 @@ impl FtpPayload {
 pub async fn handle_kernel_request(req: crate::kernel::KernelRequest, log: &crate::kernel::LogBus) -> Result<(), String> {
     let payload_val = req.payload.clone();
     
-    log.info(&req.id, "ftp", "debug", &format!("RAW PAYLOAD = {:?}", payload_val));
+    log.info(&req.id, "ftp", "debug", &format!("ACTION = {}, HOST = {:?}", req.action, req.payload.get("host")));
 
     let payload_res: Result<FtpPayload, _> = serde_json::from_value(payload_val);
     
@@ -444,7 +461,7 @@ pub async fn handle_kernel_request(req: crate::kernel::KernelRequest, log: &crat
         let pass = &payload.pass;
         let path = &payload.path;
 
-        log.info(&req.id, "ftp", "debug", &format!("PASS = [{}]", pass));
+        log.info(&req.id, "ftp", "debug", &format!("PASS = [***REDACTED***] (len={})", pass.len()));
 
         if payload.action == "test" {
             log.info(&req.id, "ftp", "init", "[1/8] Kernel收到测试探测请求");
@@ -535,7 +552,7 @@ pub async fn handle_kernel_request(req: crate::kernel::KernelRequest, log: &crat
                 if let Some(data) = &payload.data {
                     let data_bytes = data.as_bytes();
                     let mut slice = &data_bytes[..];
-                    if let Err(e) = client.put_file("sovereign_backup.json", &mut slice).await {
+                    if let Err(e) = client.put_file("sovereign_backup.db", &mut slice).await {
                          return Err(e.to_string());
                     }
                     log.ok(&req.id, "ftp", "upload", "数据已顺利落盘");

@@ -13,12 +13,12 @@ import {
   Hash,
   Info,
   Plus,
-  Rocket,
   Sliders,
   Tag,
   Trash2,
   Upload,
 } from 'lucide-react';
+import { deriveNoteTitle } from '../utils/noteTitle';
 
 interface PartitionBarProps {
   navState: NavState;
@@ -45,9 +45,10 @@ interface PartitionBarProps {
   customEvents: CalendarEvent[];
   handleExportDatabase: () => void;
   handleImportDatabase: (jsonData: string) => void;
-  handleImportNotesFromFiles: (files: FileList) => void;
-  activeTool: string;
-  setActiveTool: (tool: string) => void;
+  handleImportNotesFromFiles: (
+    files: FileList | File[],
+    options?: { duplicateMode?: 'update' | 'skip' }
+  ) => void;
   independentTags: string[];
   setIndependentTags: (tags: string[]) => void;
   noteTagsMap: Record<string, string[]>;
@@ -80,6 +81,7 @@ export default function PartitionBar({
   setSelectedFolder,
   fontSizeLevel,
   customEvents,
+  handleImportNotesFromFiles,
   independentTags,
   setIndependentTags,
   noteTagsMap,
@@ -90,6 +92,7 @@ export default function PartitionBar({
   const [collapsedPaths, setCollapsedPaths] = useState<Record<string, boolean>>({});
   const [isBatchMode, setIsBatchMode] = useState<boolean>(false);
   const [selectedNoteIds, setSelectedNoteIds] = useState<Record<string, boolean>>({});
+  const [importDuplicateMode, setImportDuplicateMode] = useState<'update' | 'skip'>('update');
 
   // Inline inputs instead of blocking window.prompt / window.confirm
   const [inlineAction, setInlineAction] = useState<
@@ -320,7 +323,9 @@ export default function PartitionBar({
   const filteredNotes = useMemo(() => {
     return nonDeletedNotes
       .filter((note) => {
+        const displayTitle = deriveNoteTitle(note);
         const matchesSearch =
+          displayTitle.toLowerCase().includes(searchQuery.toLowerCase()) ||
           note.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
           note.content.toLowerCase().includes(searchQuery.toLowerCase());
 
@@ -363,7 +368,6 @@ export default function PartitionBar({
           {navState === 'calendar' && <Calendar className="w-4 h-4 text-emerald-500" />}
           {navState === 'settings' && <Sliders className="w-4 h-4 text-sky-500" />}
           {navState === 'about' && <Info className="w-4 h-4 text-sky-500" />}
-          {navState === 'tools' && <Rocket className="w-4 h-4 text-amber-500" />}
           <span>
             {navState === 'notes'
               ? '笔记列表'
@@ -373,9 +377,7 @@ export default function PartitionBar({
               ? '日程列表'
               : navState === 'settings'
               ? '系统设置'
-              : navState === 'about'
-              ? '关于与版本'
-              : '系统工具'}
+              : '关于与版本'}
           </span>
         </h2>
         <button
@@ -471,25 +473,97 @@ export default function PartitionBar({
             </div>
 
             <div className="flex items-center justify-between gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setIsBatchMode(!isBatchMode);
-                  setSelectedNoteIds({});
-                  setConfirmBatchDelete(false);
-                }}
-                className={`px-2.5 py-1 rounded-lg border text-xs font-semibold transition-colors ${
-                  isBatchMode
-                    ? 'bg-rose-600 border-rose-500 text-white'
-                    : 'sn-surface sn-border-strong sn-muted hover:sn-text'
-                }`}
-                style={getDynamicFontSizeStyle(fontSizeLevel, 11)}
-              >
-                {isBatchMode ? '退出批量' : '批量操作'}
-              </button>
-              <span className="text-xs sn-muted font-mono tabular-nums">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsBatchMode(!isBatchMode);
+                    setSelectedNoteIds({});
+                    setConfirmBatchDelete(false);
+                  }}
+                  className={`px-2.5 py-1 rounded-lg border text-xs font-semibold transition-colors ${
+                    isBatchMode
+                      ? 'bg-rose-600 border-rose-500 text-white'
+                      : 'sn-surface sn-border-strong sn-muted hover:sn-text'
+                  }`}
+                  style={getDynamicFontSizeStyle(fontSizeLevel, 11)}
+                >
+                  {isBatchMode ? '退出批量' : '批量'}
+                </button>
+                <label
+                  className="px-2 py-1 rounded-lg border sn-surface sn-border-strong sn-muted hover:text-indigo-500 hover:border-indigo-500/40 text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1"
+                  title="批量选择多个 Markdown / TXT / JSON 文件导入"
+                >
+                  <Upload className="w-3 h-3" />
+                  <span>导入</span>
+                  <input
+                    type="file"
+                    multiple
+                    accept=".md,.markdown,.txt,.html,.htm,.json"
+                    className="hidden"
+                    onChange={(e) => {
+                      if (e.target.files && e.target.files.length > 0) {
+                        handleImportNotesFromFiles(e.target.files, {
+                          duplicateMode: importDuplicateMode,
+                        });
+                      }
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+                <label
+                  className="px-2 py-1 rounded-lg border sn-surface sn-border-strong sn-muted hover:text-emerald-500 hover:border-emerald-500/40 text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1"
+                  title="从文件夹导入 Markdown，子目录自动生成多级标签"
+                >
+                  <FolderOpen className="w-3 h-3" />
+                  <span>目录</span>
+                  <input
+                    type="file"
+                    multiple
+                    {...({ webkitdirectory: '', directory: '' } as any)}
+                    className="hidden"
+                    onChange={(e) => {
+                      if (e.target.files && e.target.files.length > 0) {
+                        handleImportNotesFromFiles(e.target.files, {
+                          duplicateMode: importDuplicateMode,
+                        });
+                      }
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+              </div>
+              <span className="text-xs sn-muted font-mono tabular-nums shrink-0">
                 {filteredNotes.length} 篇
               </span>
+            </div>
+
+            <div className="flex items-center justify-between text-[11px] sn-muted">
+              <span>导入重名策略</span>
+              <div className="flex rounded-md sn-surface border sn-border p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setImportDuplicateMode('update')}
+                  className={`px-2 py-0.5 rounded text-[10px] font-semibold transition-colors ${
+                    importDuplicateMode === 'update'
+                      ? 'bg-indigo-600 text-white'
+                      : 'sn-muted hover:sn-text'
+                  }`}
+                >
+                  更新
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setImportDuplicateMode('skip')}
+                  className={`px-2 py-0.5 rounded text-[10px] font-semibold transition-colors ${
+                    importDuplicateMode === 'skip'
+                      ? 'bg-indigo-600 text-white'
+                      : 'sn-muted hover:sn-text'
+                  }`}
+                >
+                  跳过
+                </button>
+              </div>
             </div>
 
             {isBatchMode && (
@@ -677,10 +751,10 @@ export default function PartitionBar({
                         setActiveNoteId(note.id);
                       }
                     }}
-                    className={`p-3.5 cursor-pointer border-l-2 transition-colors group ${
+                    className={`p-3.5 cursor-pointer transition-colors group ${
                       note.id === activeNoteId
-                        ? 'sn-surface border-indigo-500 sn-text'
-                        : 'border-transparent sn-text-secondary hover:bg-indigo-500/5'
+                        ? 'bg-indigo-500/10 sn-text'
+                        : 'sn-text-secondary hover:bg-indigo-500/5'
                     }`}
                   >
                     <div className="flex justify-between items-center gap-2">
@@ -696,14 +770,16 @@ export default function PartitionBar({
                                 [note.id]: e.target.checked,
                               }));
                             }}
-                            className="w-3.5 h-3.5 rounded accent-indigo-500 cursor-pointer shrink-0"
+                            className="w-4 h-4 rounded accent-indigo-500 cursor-pointer shrink-0"
                           />
                         )}
                         <h4
-                          className="font-bold truncate sn-text"
+                          className={`font-bold truncate ${
+                            note.id === activeNoteId ? 'text-indigo-500' : 'sn-text'
+                          }`}
                           style={getDynamicFontSizeStyle(fontSizeLevel, 12)}
                         >
-                          {note.title || '无标题'}
+                          {deriveNoteTitle(note)}
                         </h4>
                       </div>
                       {confirmDeleteNoteId === note.id ? (
@@ -883,7 +959,7 @@ export default function PartitionBar({
                         onClick={() => setActiveNoteId(matchedNote.id)}
                         className="w-full text-left px-2.5 py-1.5 sn-elevated border sn-border hover:border-indigo-500 rounded text-[11px] text-indigo-500 flex items-center justify-between truncate"
                       >
-                        <span className="truncate">打开：{matchedNote.title}</span>
+                        <span className="truncate">打开：{deriveNoteTitle(matchedNote)}</span>
                         <CheckCircle2 className="w-3.5 h-3.5 shrink-0 ml-1" />
                       </button>
                     ) : (

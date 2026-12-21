@@ -47,6 +47,12 @@ import {
 } from '../lib/ai';
 import { universalExport } from '../utils/export';
 import { safeStorage } from '../utils/safeStorage';
+import {
+  deriveNoteTitle,
+  parseBackupJsonPayload,
+  sanitizeImportedNote,
+  utf8ToBase64,
+} from '../utils/noteTitle';
 
 interface SettingsViewProps {
   activeSettingsTab: SettingsTab;
@@ -72,7 +78,9 @@ interface SettingsViewProps {
   ftpConfig?: FtpConfig;
   setFtpConfig?: (cfg: FtpConfig) => void;
   handleExportDatabase: () => void;
+  handleExportJsonBackup: () => void;
   handleImportDatabase: (jsonData: string) => void;
+  handleImportBackupFile: (file: File) => Promise<void>;
   presets: AiModelPreset[];
   activePresetId: string;
   onSelectPreset: (id: string) => void;
@@ -122,7 +130,9 @@ export default function SettingsView({
   ftpConfig,
   setFtpConfig,
   handleExportDatabase,
-  handleImportDatabase,
+  handleExportJsonBackup,
+  handleImportDatabase: _handleImportDatabase,
+  handleImportBackupFile,
   presets,
   activePresetId,
   onSelectPreset,
@@ -482,40 +492,189 @@ export default function SettingsView({
     }
   };
 
+  const uint8ToBase64Safe = (bytes: Uint8Array): string => {
+    let binary = '';
+    const chunkSize = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+    }
+    return btoa(binary);
+  };
+
+  const base64ToUint8Safe = (base64: string): Uint8Array => {
+    const cleaned = base64.replace(/\s+/g, '');
+    const binary = atob(cleaned);
+    const len = binary.length;
+    const out = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      out[i] = binary.charCodeAt(i);
+    }
+    return out;
+  };
+
+  const tryFetchDbSnapshotBytes = async (): Promise<Uint8Array | null> => {
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/backup/export-db`);
+      if (!res.ok) return null;
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (bytes.byteLength < 100) return null;
+      // Verify SQLite header "SQLite format 3\0"
+      const header = String.fromCharCode(...bytes.subarray(0, 15));
+      return header === 'SQLite format 3' ? bytes : null;
+    } catch {
+      return null;
+    }
+  };
+
   const handleAndroidFtpPush = async () => {
+    if (!Capacitor.isNativePlatform()) {
+      notify('info', '请在 Android 客户端中使用 Native FTP 上传，桌面端请使用上方「同步至 FTP」按钮');
+      return;
+    }
     setBackupStatus('正在通过 Android Native 上传备份...');
     try {
       const opts = getNativeFtpOptions();
-      const { getLocalNotes } = await import('../lib/api');
-      const content = JSON.stringify(getLocalNotes(), null, 2);
-      const result = await FTP.uploadFile({
-        ...opts,
-        filename: 'sovereign_backup.json',
-        content,
-      });
-      setBackupStatus(result.success ? 'Android Native FTP 推送成功' : 'Android Native FTP 上传失败');
+      if (!opts.host) {
+        setBackupStatus('请先填写 FTP 服务器地址');
+        return;
+      }
+
+      // Prefer SQLite .db snapshot when kernel is available; otherwise upload JSON safely without crashing
+      const dbBytes = await tryFetchDbSnapshotBytes();
+      if (dbBytes) {
+        const result = await FTP.uploadFile({
+          ...opts,
+          filename: 'sovereign_backup.db',
+          content: uint8ToBase64Safe(dbBytes),
+          encoding: 'base64',
+        });
+        setBackupStatus(
+          result.success
+            ? 'Android Native FTP 已上传 SQLite 备份 (sovereign_backup.db)'
+            : `Android Native FTP 上传失败: ${result.message || '未知错误'}`
+        );
+        await addSyncLog(
+          result.success ? 'SUCCESS' : 'ERROR',
+          `[Android FTP] 上传 sovereign_backup.db (${dbBytes.byteLength} bytes): ${result.message || ''}`,
+          undefined,
+          'ftp',
+          'native_upload'
+        );
+      } else {
+        const { getLocalNotes } = await import('../lib/api');
+        const payload = JSON.stringify(
+          {
+            format: 'sovereignnote-json-backup',
+            version: '4.0.0',
+            exportedAt: new Date().toISOString(),
+            notes: getLocalNotes(),
+            customEvents,
+            independentTags,
+            noteTagsMap,
+          },
+          null,
+          2
+        );
+        const result = await FTP.uploadFile({
+          ...opts,
+          filename: 'sovereign_backup.json',
+          content: utf8ToBase64(payload),
+          encoding: 'base64',
+        });
+        setBackupStatus(
+          result.success
+            ? 'Android Native FTP 已上传备份 (sovereign_backup.json，当前离线无本地 .db 内核)'
+            : `Android Native FTP 上传失败: ${result.message || '未知错误'}`
+        );
+        await addSyncLog(
+          result.success ? 'SUCCESS' : 'ERROR',
+          `[Android FTP] 上传 sovereign_backup.json: ${result.message || ''}`,
+          undefined,
+          'ftp',
+          'native_upload'
+        );
+      }
     } catch (err: any) {
-      setBackupStatus(`Android Native FTP 失败: ${err?.message || err}`);
+      const msg = err?.message || String(err);
+      setBackupStatus(`Android Native FTP 上传失败: ${msg}`);
+      await addSyncLog('ERROR', `[Android FTP] 上传异常: ${msg}`, undefined, 'ftp', 'native_upload_error');
     } finally {
       fetchRealSyncLogs();
     }
   };
 
   const handleAndroidFtpPull = async () => {
-    setBackupStatus('正在通过 Android Native 拉取合并...');
+    if (!Capacitor.isNativePlatform()) {
+      notify('info', '请在 Android 客户端中使用 Native FTP 拉取');
+      return;
+    }
+    setBackupStatus('正在通过 Android Native 拉取备份...');
     try {
       const opts = getNativeFtpOptions();
-      const result = await FTP.downloadFile({ ...opts, filename: 'sovereign_backup.json' });
-      if (result.success && result.content) {
-        const parsed = JSON.parse(result.content);
-        const downloaded = Array.isArray(parsed) ? parsed : parsed?.notes || [];
-        const { getLocalNotes, mergeNotesLWW, saveLocalNotes } = await import('../lib/api');
-        const merged = mergeNotesLWW(getLocalNotes(), downloaded);
-        saveLocalNotes(merged);
-        if (setNotes) setNotes(merged);
-        setBackupStatus('Android Native FTP 拉取合并成功');
-      } else {
-        setBackupStatus('Android Native FTP 拉取失败');
+      if (!opts.host) {
+        setBackupStatus('请先填写 FTP 服务器地址');
+        return;
+      }
+
+      // Try primary SQLite .db backup first
+      let restored = false;
+      try {
+        const dbDl = await FTP.downloadFile({
+          ...opts,
+          filename: 'sovereign_backup.db',
+          encoding: 'base64',
+        });
+        if (dbDl.success && dbDl.content) {
+          const bytes = base64ToUint8Safe(dbDl.content);
+          const formData = new FormData();
+          formData.append(
+            'file',
+            new Blob([bytes as unknown as BlobPart], { type: 'application/octet-stream' }),
+            'sovereign_backup.db'
+          );
+          const impRes = await fetch(`${getApiBaseUrl()}/backup/import`, {
+            method: 'POST',
+            body: formData,
+          });
+          if (impRes.ok) {
+            const { syncWithBackend, saveLocalNotes } = await import('../lib/api');
+            const synced = await syncWithBackend();
+            if (synced.success) {
+              const purelyNotes = synced.notes.filter((n) => n.id !== '__SOVEREIGN_APP_STATE__');
+              saveLocalNotes(purelyNotes);
+              if (setNotes) setNotes(purelyNotes);
+            }
+            setBackupStatus('Android Native FTP 已从 sovereign_backup.db 恢复并合并');
+            restored = true;
+          }
+        }
+      } catch {
+        // Fallback to legacy JSON backup
+      }
+
+      if (!restored) {
+        const result = await FTP.downloadFile({
+          ...opts,
+          filename: 'sovereign_backup.json',
+          encoding: 'utf8',
+        });
+        if (result.success && result.content) {
+          const parsed = parseBackupJsonPayload(result.content);
+          const { getLocalNotes, mergeNotesLWW, saveLocalNotes } = await import('../lib/api');
+          const merged = mergeNotesLWW(getLocalNotes(), parsed.notes);
+          saveLocalNotes(merged);
+          if (setNotes) setNotes(merged);
+          if (parsed.customEvents) setCustomEvents(parsed.customEvents);
+          if (parsed.independentTags) {
+            setIndependentTags(Array.from(new Set([...independentTags, ...parsed.independentTags])));
+          }
+          if (parsed.noteTagsMap) {
+            setNoteTagsMap({ ...noteTagsMap, ...parsed.noteTagsMap });
+          }
+          setBackupStatus(`Android Native FTP 已从旧版 JSON 恢复合并 ${parsed.notes.length} 篇笔记`);
+        } else {
+          setBackupStatus('Android Native FTP 未找到可用的备份文件');
+        }
       }
     } catch (err: any) {
       setBackupStatus(`Android Native FTP 拉取失败: ${err?.message || err}`);
@@ -525,29 +684,111 @@ export default function SettingsView({
   };
 
   const handleAndroidFtpSync = async () => {
+    if (!Capacitor.isNativePlatform()) {
+      notify('info', '请在 Android 客户端中使用 Native FTP 双向同步');
+      return;
+    }
     setBackupStatus('正在通过 Android Native 执行双向 LWW 合并...');
     try {
       const opts = getNativeFtpOptions();
-      let downloadedNotes: Note[] = [];
-      try {
-        const dl = await FTP.downloadFile({ ...opts, filename: 'sovereign_backup.json' });
-        if (dl.success && dl.content) {
-          const parsed = JSON.parse(dl.content);
-          downloadedNotes = Array.isArray(parsed) ? parsed : parsed?.notes || [];
-        }
-      } catch (dlErr) {
-        console.warn('No remote FTP backup yet, starting fresh upload:', dlErr);
+      if (!opts.host) {
+        setBackupStatus('请先填写 FTP 服务器地址');
+        return;
       }
-      const { getLocalNotes, mergeNotesLWW, saveLocalNotes } = await import('../lib/api');
-      const merged = mergeNotesLWW(getLocalNotes(), downloadedNotes);
-      saveLocalNotes(merged);
-      if (setNotes) setNotes(merged);
-      const up = await FTP.uploadFile({
-        ...opts,
-        filename: 'sovereign_backup.json',
-        content: JSON.stringify(merged, null, 2),
-      });
-      setBackupStatus(up.success ? 'Android Native FTP 双向同步成功' : '上传阶段失败');
+
+      // 1) Pull remote backup (.db preferred, fallback to legacy .json)
+      let downloadedNotes: Note[] = [];
+      let pulledDb = false;
+      try {
+        const dbDl = await FTP.downloadFile({
+          ...opts,
+          filename: 'sovereign_backup.db',
+          encoding: 'base64',
+        });
+        if (dbDl.success && dbDl.content) {
+          const bytes = base64ToUint8Safe(dbDl.content);
+          const formData = new FormData();
+          formData.append(
+            'file',
+            new Blob([bytes as unknown as BlobPart], { type: 'application/octet-stream' }),
+            'sovereign_backup.db'
+          );
+          const impRes = await fetch(`${getApiBaseUrl()}/backup/import`, {
+            method: 'POST',
+            body: formData,
+          });
+          if (impRes.ok) {
+            pulledDb = true;
+            const { syncWithBackend, saveLocalNotes } = await import('../lib/api');
+            const synced = await syncWithBackend();
+            if (synced.success) {
+              const purelyNotes = synced.notes.filter((n) => n.id !== '__SOVEREIGN_APP_STATE__');
+              saveLocalNotes(purelyNotes);
+              if (setNotes) setNotes(purelyNotes);
+            }
+          }
+        }
+      } catch {
+        // Ignore missing .db and try legacy .json
+      }
+
+      if (!pulledDb) {
+        try {
+          const dl = await FTP.downloadFile({
+            ...opts,
+            filename: 'sovereign_backup.json',
+            encoding: 'utf8',
+          });
+          if (dl.success && dl.content) {
+            const parsed = parseBackupJsonPayload(dl.content);
+            downloadedNotes = parsed.notes;
+          }
+        } catch (dlErr) {
+          console.warn('No remote FTP backup yet, starting fresh upload:', dlErr);
+        }
+        const { getLocalNotes, mergeNotesLWW, saveLocalNotes } = await import('../lib/api');
+        const merged = mergeNotesLWW(getLocalNotes(), downloadedNotes);
+        saveLocalNotes(merged);
+        if (setNotes) setNotes(merged);
+      }
+
+      // 2) Push merged snapshot back (.db if kernel available, else JSON)
+      const dbBytes = await tryFetchDbSnapshotBytes();
+      if (dbBytes) {
+        const up = await FTP.uploadFile({
+          ...opts,
+          filename: 'sovereign_backup.db',
+          content: uint8ToBase64Safe(dbBytes),
+          encoding: 'base64',
+        });
+        setBackupStatus(
+          up.success ? 'Android Native FTP 双向同步完成 (.db)' : `上传阶段失败: ${up.message || ''}`
+        );
+      } else {
+        const { getLocalNotes } = await import('../lib/api');
+        const mergedPayload = JSON.stringify(
+          {
+            format: 'sovereignnote-json-backup',
+            version: '4.0.0',
+            exportedAt: new Date().toISOString(),
+            notes: getLocalNotes(),
+            customEvents,
+            independentTags,
+            noteTagsMap,
+          },
+          null,
+          2
+        );
+        const up = await FTP.uploadFile({
+          ...opts,
+          filename: 'sovereign_backup.json',
+          content: utf8ToBase64(mergedPayload),
+          encoding: 'base64',
+        });
+        setBackupStatus(
+          up.success ? 'Android Native FTP 双向同步完成 (.json)' : `上传阶段失败: ${up.message || ''}`
+        );
+      }
     } catch (err: any) {
       setBackupStatus(`Android Native FTP 双向同步失败: ${err?.message || err}`);
     } finally {
@@ -632,10 +873,13 @@ export default function SettingsView({
         filename: 'notes.json',
         content: JSON.stringify(notes, null, 2),
       });
-      const mdContent = notes
-        .filter((n) => !n.deleted)
-        .map((n) => `# ${n.title}\n\n${n.content}`)
-        .join('\n\n---\n\n');
+      const activeList = notes.filter((n) => !n.deleted);
+      const mdContent =
+        activeList.length > 0
+          ? activeList
+              .map((n) => `# ${deriveNoteTitle(n)}\n\n${n.content || ''}`)
+              .join('\n\n---\n\n')
+          : '# SovereignNote 导出\n\n当前暂无笔记内容。';
       await SovereignNative.exportFile({
         folderName: 'export',
         filename: `notes-${timestamp}.md`,
@@ -650,23 +894,58 @@ export default function SettingsView({
 
   const handleNativeImportFile = async (folderName: string, fileName: string) => {
     try {
+      const lower = fileName.toLowerCase();
+      if (lower.endsWith('.db') || lower.endsWith('.sqlite') || lower.endsWith('.zip')) {
+        const res = await SovereignNative.importFile({
+          folderName,
+          filename: fileName,
+          encoding: 'base64',
+        });
+        const bytes = base64ToUint8Safe(res.content);
+        const fileObj = new File([bytes as unknown as BlobPart], fileName, {
+          type: 'application/octet-stream',
+        });
+        await handleImportBackupFile(fileObj);
+        setNativeStatusMessage(`已从 ${fileName} 执行数据库恢复导入`);
+        return;
+      }
+
       const res = await SovereignNative.importFile({ folderName, filename: fileName });
-      const parsed = JSON.parse(res.content);
-      const imported: Note[] = Array.isArray(parsed) ? parsed : parsed?.notes || [];
-      if (imported.length > 0 && setNotes) {
+      if (lower.endsWith('.md') || lower.endsWith('.markdown') || lower.endsWith('.txt')) {
+        const cleanTitle = fileName.replace(/\.[^/.]+$/, '').trim();
+        const newNote = sanitizeImportedNote({
+          title: cleanTitle,
+          content: res.content,
+          type: 'markdown',
+        });
+        if (newNote && setNotes) {
+          const finalNotes = [newNote, ...notes];
+          setNotes(finalNotes);
+          safeStorage.setItem('sovereign_notes', JSON.stringify(finalNotes));
+          setNativeStatusMessage(`已从 ${fileName} 导入 1 篇 Markdown 笔记`);
+        }
+        return;
+      }
+
+      const parsed = parseBackupJsonPayload(res.content);
+      if (parsed.notes.length > 0 && setNotes) {
         const mergedMap: Record<string, Note> = {};
-        for (const n of [...imported, ...notes]) {
-          if (!mergedMap[n.id] || n.updated_at > mergedMap[n.id].updated_at) {
+        for (const n of [...parsed.notes, ...notes]) {
+          if (!mergedMap[n.id] || n.updated_at >= mergedMap[n.id].updated_at) {
             mergedMap[n.id] = n;
           }
         }
         const finalNotes = Object.values(mergedMap);
         setNotes(finalNotes);
         safeStorage.setItem('sovereign_notes', JSON.stringify(finalNotes));
-        if (Array.isArray(parsed?.customEvents)) setCustomEvents(parsed.customEvents);
-        if (Array.isArray(parsed?.independentTags)) setIndependentTags(parsed.independentTags);
-        if (parsed?.noteTagsMap) setNoteTagsMap(parsed.noteTagsMap);
-        setNativeStatusMessage(`已从 ${fileName} 合并恢复 ${imported.length} 篇笔记`);
+        if (parsed.customEvents) setCustomEvents(parsed.customEvents);
+        if (parsed.independentTags) {
+          setIndependentTags(Array.from(new Set([...independentTags, ...parsed.independentTags])));
+        }
+        if (parsed.noteTagsMap) setNoteTagsMap({ ...noteTagsMap, ...parsed.noteTagsMap });
+        setNativeStatusMessage(`已从 ${fileName} 合并恢复 ${parsed.notes.length} 篇笔记`);
+      } else {
+        setNativeStatusMessage(`${fileName} 中没有可导入的笔记`);
       }
     } catch (err: any) {
       setNativeStatusMessage(`导入失败: ${err?.message || err}`);
@@ -2322,27 +2601,34 @@ export default function SettingsView({
             </div>
 
             {/* Manual Import/Export */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
               <button
                 type="button"
                 onClick={handleExportDatabase}
                 className="p-4 sn-panel rounded-xl border sn-border hover:border-indigo-500 text-left transition-colors"
               >
-                <h3 className="font-bold text-sm text-indigo-500 mb-1">导出 LWW 全量数据库</h3>
-                <p className="text-xs sn-muted">打包笔记、标签与日程为备份快照下载。</p>
+                <h3 className="font-bold text-sm text-indigo-500 mb-1">导出 SQLite 数据库 (.db)</h3>
+                <p className="text-xs sn-muted">导出完整 SQLite 数据库快照（推荐网络备份格式）。</p>
+              </button>
+              <button
+                type="button"
+                onClick={handleExportJsonBackup}
+                className="p-4 sn-panel rounded-xl border sn-border hover:border-emerald-500 text-left transition-colors"
+              >
+                <h3 className="font-bold text-sm text-emerald-500 mb-1">导出 JSON 快照 (.json)</h3>
+                <p className="text-xs sn-muted">打包笔记、标签与日程为通用可读 JSON 文件，离线可用。</p>
               </button>
               <label className="p-4 sn-panel rounded-xl border sn-border hover:border-indigo-500 text-left cursor-pointer transition-colors">
-                <h3 className="font-bold text-sm text-indigo-500 mb-1">导入 LWW 数据库合并</h3>
-                <p className="text-xs sn-muted">导入 JSON 快照文件并按时间戳自动合并。</p>
+                <h3 className="font-bold text-sm text-indigo-500 mb-1">导入备份并合并</h3>
+                <p className="text-xs sn-muted">支持 .db 数据库及旧版 .json / .zip 备份，自动按时间合并。</p>
                 <input
                   type="file"
-                  accept=".json"
+                  accept=".db,.sqlite,.json,.zip"
                   className="hidden"
                   onChange={async (e) => {
                     const file = e.target.files?.[0];
                     if (file) {
-                      const text = await file.text();
-                      handleImportDatabase(text);
+                      await handleImportBackupFile(file);
                     }
                     e.target.value = '';
                   }}

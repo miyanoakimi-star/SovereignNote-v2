@@ -28,6 +28,7 @@ export interface SovereignNativePlugin {
     folderName: string;
     filename: string;
     content: string;
+    encoding?: 'utf8' | 'base64';
   }): Promise<{
     success: boolean;
     path: string;
@@ -37,6 +38,7 @@ export interface SovereignNativePlugin {
   importFile(options: {
     folderName: string;
     filename: string;
+    encoding?: 'utf8' | 'base64';
   }): Promise<{
     success: boolean;
     content: string;

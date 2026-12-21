@@ -380,3 +380,76 @@ pub fn update_note(pool: &DbPool, note: Note) -> Result<Note, rusqlite::Error> {
         Ok(note)
     }
 }
+
+/// Create a consistent, standalone SQLite `.db` snapshot of the current database using `VACUUM INTO`.
+pub fn create_db_snapshot<P: AsRef<Path>>(pool: &DbPool, dest_path: P) -> Result<(), String> {
+    let dest = dest_path.as_ref();
+    if dest.exists() {
+        let _ = std::fs::remove_file(dest);
+    }
+    let dest_str = dest
+        .to_str()
+        .ok_or_else(|| "备份目标路径包含无效 UTF-8 字符".to_string())?;
+
+    let conn = pool
+        .get()
+        .map_err(|e| format!("无法获取数据库连接: {}", e))?;
+    conn.execute("VACUUM INTO ?1", params![dest_str])
+        .map_err(|e| format!("生成 SQLite 快照失败: {}", e))?;
+    Ok(())
+}
+
+/// Validate a SQLite `.db` header, read all notes read-only, and merge into the active DB via LWW.
+pub fn merge_from_db_file<P: AsRef<Path>>(pool: &DbPool, src_path: P) -> Result<Vec<Note>, String> {
+    use std::io::Read;
+    let src = src_path.as_ref();
+
+    let mut header = [0u8; 16];
+    {
+        let mut f = std::fs::File::open(src)
+            .map_err(|e| format!("无法打开导入的数据库文件: {}", e))?;
+        f.read_exact(&mut header)
+            .map_err(|_| "导入的文件过短，不是有效的 SQLite 数据库".to_string())?;
+    }
+    if &header != b"SQLite format 3\0" {
+        return Err("文件头校验失败，请确认导入的是有效的 SQLite .db 文件".to_string());
+    }
+
+    let import_conn = rusqlite::Connection::open_with_flags(
+        src,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| format!("只读打开导入数据库失败: {}", e))?;
+
+    let mut stmt = import_conn
+        .prepare("SELECT id, title, content, created_at, updated_at, deleted FROM notes")
+        .map_err(|e| format!("导入数据库缺少兼容的 notes 表结构: {}", e))?;
+
+    let rows = stmt
+        .query_map([], |row| {
+            let deleted_val: i32 = row.get(5).unwrap_or(0);
+            Ok(Note {
+                id: row.get(0)?,
+                title: row.get(1).unwrap_or_default(),
+                content: row.get(2).unwrap_or_default(),
+                created_at: row.get(3).unwrap_or(0),
+                updated_at: row.get(4).unwrap_or(0),
+                deleted: deleted_val != 0,
+            })
+        })
+        .map_err(|e| format!("读取导入数据库笔记失败: {}", e))?;
+
+    let mut incoming_notes = Vec::new();
+    for item in rows {
+        if let Ok(note) = item {
+            if !note.id.trim().is_empty() {
+                incoming_notes.push(note);
+            }
+        }
+    }
+    drop(stmt);
+    drop(import_conn);
+
+    sync_notes(pool, incoming_notes).map_err(|e| format!("合并数据库记录失败: {}", e))
+}
+

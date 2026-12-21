@@ -25,7 +25,6 @@ import NoteEditor from './NoteEditor';
 import AiAssistantDrawer from './AiAssistantDrawer';
 import CalendarView from './CalendarView';
 import SettingsView from './SettingsView';
-import ToolsView from './ToolsView';
 import { ToastBanner, ToastNotice } from './UiFeedback';
 
 interface MainAreaProps {
@@ -55,15 +54,15 @@ interface MainAreaProps {
   setActiveNoteId: (id: string | null) => void;
   setNavState: (state: NavState) => void;
   handleExportDatabase: () => void;
+  handleExportJsonBackup: () => void;
   handleImportDatabase: (jsonData: string) => void;
+  handleImportBackupFile: (file: File) => Promise<void>;
   isPartitionOpen: boolean;
   setIsPartitionOpen: (open: boolean) => void;
   themeMode: 'day' | 'night';
   setThemeMode: (mode: 'day' | 'night') => void;
   deviceProfile: string;
   applyDevicePreset: (profile: string) => void;
-  activeTool: string;
-  setActiveTool: (tool: string) => void;
   independentTags: string[];
   setIndependentTags: (tags: string[]) => void;
   noteTagsMap: Record<string, string[]>;
@@ -74,9 +73,9 @@ interface MainAreaProps {
   setSearchQuery?: (query: string) => void;
 }
 
-const RELEASE_VERSION = 'v3.2.2';
+const RELEASE_VERSION = 'v4.0.0';
 const RELEASE_CHANGELOG =
-  '## SovereignNote 核心更新\n\n- **自定义 AI 助手与多模型预设**: 支持笔记润色、续写、摘要、纠错翻译、侧栏上下文对话、一键生成思维导图以及自动提取标签与日程。\n- **日夜主题对比度优化**: 全面采用语义化色彩变量，确保日间与夜间模式均清晰舒适。';
+  '## SovereignNote v4.0.0 更新日志\n\n- **界面精简与触控优化**: 移除重复的工具箱视图，统一归拢备份、同步与设备适配入口，兼顾桌面端与触控平板的操作效率。\n- **智能标题识别**: 留空或默认标题的笔记会自动提取正文首行作为展示标题，彻底告别「无标题笔记」。\n- **数据库 `.db` 与 JSON 双轨备份**: 网络备份升级为 SQLite `.db` 快照，同时支持恢复旧版 `.json` / `.zip` 备份；本地导出新增完整 `.json` 格式并修复导出空白文件问题。\n- **Markdown 文件夹与批量导入**: 支持选择单个或多个 `.md` 文件及整个文件夹导入，自动将子目录结构映射为多级标签，并支持同名更新或跳过。\n- **稳定性增强**: 针对诺基亚 N1（Android 5.1.1）加固 FTP 传输与二进制编码处理，优化备份导入校验逻辑，避免异常文件引发闪退。';
 
 export default function MainArea({
   navState,
@@ -100,15 +99,15 @@ export default function MainArea({
   setActiveNoteId,
   setNavState,
   handleExportDatabase,
+  handleExportJsonBackup,
   handleImportDatabase,
+  handleImportBackupFile,
   isPartitionOpen,
   setIsPartitionOpen,
   themeMode,
   setThemeMode,
   deviceProfile,
   applyDevicePreset,
-  activeTool,
-  setActiveTool,
   independentTags,
   setIndependentTags,
   noteTagsMap,
@@ -312,7 +311,9 @@ export default function MainArea({
         ftpConfig={ftpConfig}
         setFtpConfig={setFtpConfig}
         handleExportDatabase={handleExportDatabase}
+        handleExportJsonBackup={handleExportJsonBackup}
         handleImportDatabase={handleImportDatabase}
+        handleImportBackupFile={handleImportBackupFile}
         presets={presets}
         activePresetId={activePresetId}
         onSelectPreset={handleSelectPreset}
@@ -325,27 +326,6 @@ export default function MainArea({
         onResetCustomCommands={handleResetCustomCommands}
         notify={notify}
         releaseVersion={RELEASE_VERSION}
-      />
-    );
-  } else if (navState === 'tools') {
-    contentView = (
-      <ToolsView
-        activeTool={activeTool}
-        setActiveTool={setActiveTool}
-        notes={notes}
-        customEvents={customEvents}
-        webdavConfig={webdavConfig}
-        ftpConfig={ftpConfig}
-        handleExportDatabase={handleExportDatabase}
-        handleImportDatabase={handleImportDatabase}
-        setNavState={setNavState}
-        fontSizeLevel={fontSizeLevel}
-        setFontSizeLevel={setFontSizeLevel}
-        uiScale={uiScale}
-        setUiScale={setUiScale}
-        deviceProfile={deviceProfile}
-        applyDevicePreset={applyDevicePreset}
-        notify={notify}
       />
     );
   } else if (navState === 'calendar') {

@@ -71,7 +71,7 @@ export interface ProbeLogItem {
   layer?: string;
 }
 
-export type NavState = 'notes' | 'tags' | 'calendar' | 'settings' | 'about' | 'tools';
+export type NavState = 'notes' | 'tags' | 'calendar' | 'settings' | 'about';
 
 export type SettingsTab = 'general' | 'appearance' | 'editor' | 'calendar' | 'ai' | 'sync' | 'about';
 
