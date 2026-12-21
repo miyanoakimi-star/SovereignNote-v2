@@ -189,6 +189,16 @@ public class FTPPlugin extends Plugin {
         call.reject(prefix + ": " + msg);
     }
 
+    private String safeReplyString(FTPClient ftp) {
+        if (ftp == null) return "";
+        try {
+            String reply = ftp.getReplyString();
+            return reply != null ? reply.trim() : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
     @PluginMethod
     public void testConnection(PluginCall call) {
         final FtpArgs args = extractArgs(call);
@@ -274,7 +284,9 @@ public class FTPPlugin extends Plugin {
                 out = new ByteArrayOutputStream(BUFFER_SIZE);
                 boolean success = ftp.retrieveFile(safeName, out);
                 if (!success) {
-                    call.reject("下载文件失败或远端不存在: " + safeName + " (" + ftp.getReplyString().trim() + ")");
+                    String reply = safeReplyString(ftp);
+                    String detail = reply.isEmpty() ? "" : " (" + reply + ")";
+                    call.reject("下载文件失败或远端不存在: " + safeName + detail);
                     return;
                 }
 
@@ -355,8 +367,8 @@ public class FTPPlugin extends Plugin {
                     ret.put("message", "文件上传成功");
                     call.resolve(ret);
                 } else {
-                    String reply = ftp.getReplyString() != null ? ftp.getReplyString().trim() : "";
-                    call.reject("上传文件到 FTP 服务器失败 " + reply);
+                    String reply = safeReplyString(ftp);
+                    call.reject(reply.isEmpty() ? "上传文件到 FTP 服务器失败" : "上传文件到 FTP 服务器失败: " + reply);
                 }
             } catch (Throwable t) {
                 safeReject(call, "FTP 上传文件异常", t);
